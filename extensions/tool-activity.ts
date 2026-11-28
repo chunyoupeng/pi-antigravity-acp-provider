@@ -4,6 +4,7 @@ import {
 	createBashToolDefinition,
 	createReadToolDefinition,
 	createEditToolDefinition,
+	createWriteToolDefinition,
 	SettingsManager,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -24,6 +25,11 @@ export interface CompactDiff {
 	path: string;
 	lines: string[];
 }
+/** A file the tool created: agy reports it as a diff without old text, but it renders as a write. */
+export interface CreatedFile {
+	path: string;
+	content: string;
+}
 export interface ToolActivityEntry extends AcpToolActivity {
 	/** One display row per invocation; ACP IDs can be reused in later turns. */
 	rowId: string;
@@ -33,6 +39,8 @@ export interface ToolActivityEntry extends AcpToolActivity {
 	durationMs?: number;
 	/** Pre-computed compact diff lines so full oldText/newText files are not persisted or re-diffed per frame. */
 	diffs?: CompactDiff[];
+	/** Set instead of `diffs` when the call created one new file. */
+	created?: CreatedFile;
 	/**
 	 * Set when assistant text streamed between the previous row and this one. ACP turns stream as one
 	 * Pi message, so `message_end` cannot separate read groups; restore uses this flag instead.
@@ -179,6 +187,7 @@ export function registerToolActivity(
 	const bashDefinition = createBashToolDefinition(cwd);
 	const readDefinition = createReadToolDefinition(cwd);
 	const editDefinition = createEditToolDefinition(cwd);
+	const writeDefinition = createWriteToolDefinition(cwd);
 	const bash: ToolRenderers = {
 		renderCall(args, theme, context) {
 			const params = { command: String(record(args).command ?? "") };
@@ -207,6 +216,18 @@ export function registerToolActivity(
 		renderCall(args, theme, context) {
 			const params = { path: String(record(args).path ?? ""), edits: [] };
 			return editDefinition.renderCall!(params, theme, { ...context, args: params, state: {} });
+		},
+	};
+	const write: ToolRenderers = {
+		renderCall(args, theme, context) {
+			const input = record(args);
+			const params = { path: String(input.path ?? ""), content: String(input.content ?? "") };
+			return writeDefinition.renderCall!(params, theme, { ...context, args: params });
+		},
+		renderResult(result, options, theme, context) {
+			const input = record(context.args);
+			const params = { path: String(input.path ?? ""), content: String(input.content ?? "") };
+			return writeDefinition.renderResult!(result, options, theme, { ...context, args: params });
 		},
 	};
 
@@ -387,6 +408,7 @@ export function registerToolActivity(
 				expanded: boolean;
 				previewCollapsed: boolean;
 				elapsedBucket: number | undefined;
+				bulletOn: boolean | undefined;
 				outputPad: number;
 				lines: string[];
 			}
@@ -410,6 +432,7 @@ export function registerToolActivity(
 				const elapsedBucket = isRunningTimed
 					? Math.floor(Math.max(0, Date.now() - latest.observedAt!) / 1000)
 					: undefined;
+				const bulletOn = isFinished(latest) ? undefined : runningBulletOn();
 				if (
 					cached &&
 					cached.latest === latest &&
@@ -417,16 +440,17 @@ export function registerToolActivity(
 					cached.expanded === expanded &&
 					cached.previewCollapsed === currentRow.previewCollapsed &&
 					cached.elapsedBucket === elapsedBucket &&
+					cached.bulletOn === bulletOn &&
 					cached.outputPad === outputPad
 				) {
 					return cached.lines;
 				}
 				const lines = padRows(
-					(inner) => renderToolRow(latest, { bash, read, edit }, cwd, expanded, currentRow.previewCollapsed, keyHints, theme, inner),
+					(inner) => renderToolRow(latest, { bash, read, edit, write }, cwd, expanded, currentRow.previewCollapsed, keyHints, theme, inner),
 					width,
 					outputPad,
 				);
-				cached = { latest, width, expanded, previewCollapsed: currentRow.previewCollapsed, elapsedBucket, outputPad, lines };
+				cached = { latest, width, expanded, previewCollapsed: currentRow.previewCollapsed, elapsedBucket, bulletOn, outputPad, lines };
 				return lines;
 			},
 		} satisfies Component;
@@ -524,11 +548,16 @@ function compactActivityEntry(
 		(item): item is Extract<NonNullable<AcpToolActivity["toolCall"]["content"]>[number], { type: "diff" }> =>
 			item.type === "diff",
 	);
-	const diffs = rawDiffs.length > 0
+	// agy sends no old text when the file did not exist; an overwrite carries the old file and stays a diff.
+	const created = rawDiffs.length === 1 && rawDiffs[0]!.oldText == null
+		? { path: rawDiffs[0]!.path, content: rawDiffs[0]!.newText }
+		: undefined;
+	const diffs = !created && rawDiffs.length > 0
 		? rawDiffs.map((item) => ({ path: item.path, lines: computeDiffLines(item.path, item.oldText, item.newText) }))
 		: undefined;
-	const toolCall = diffs ? stripDiffContent(activity.toolCall) : activity.toolCall;
-	const update = diffs && "content" in activity.update ? stripDiffContent(activity.update) : activity.update;
+	const stripped = created !== undefined || diffs !== undefined;
+	const toolCall = stripped ? stripDiffContent(activity.toolCall) : activity.toolCall;
+	const update = stripped && "content" in activity.update ? stripDiffContent(activity.update) : activity.update;
 	return {
 		...activity,
 		update,
@@ -537,6 +566,7 @@ function compactActivityEntry(
 		observedAt,
 		...(durationMs !== undefined ? { durationMs } : {}),
 		...(diffs ? { diffs } : {}),
+		...(created ? { created } : {}),
 	};
 }
 
@@ -763,9 +793,16 @@ function renderActivityGroup(
 	return lines;
 }
 
+/** A running row's bullet blinks: dim for one interval, blank for the next, like Pi's own tool rows. */
+const RUNNING_BULLET_INTERVAL_MS = 500;
+
+function runningBulletOn(): boolean {
+	return Math.floor(Date.now() / RUNNING_BULLET_INTERVAL_MS) % 2 === 0;
+}
+
 function renderToolRow(
 	activity: ToolActivityEntry,
-	renderers: { bash: ToolRenderers; read: ToolRenderers; edit: ToolRenderers },
+	renderers: { bash: ToolRenderers; read: ToolRenderers; edit: ToolRenderers; write: ToolRenderers },
 	cwd: string,
 	expanded: boolean,
 	previewCollapsed: boolean,
@@ -776,8 +813,9 @@ function renderToolRow(
 	const call = activity.toolCall;
 	const input = record(call.rawInput);
 	const diffs = entryDiffs(activity);
+	const created = activity.created;
 	const filePath = input.path ?? input.Path ?? input.file_path ?? input.filePath ?? input.AbsolutePath ?? input.absolute_path ?? call.locations?.[0]?.path ??
-		diffs[0]?.path;
+		created?.path ?? diffs[0]?.path;
 	const isPartial = call.status !== "completed" && call.status !== "failed";
 	const isError = call.status === "failed";
 	let args: Record<string, unknown> = input;
@@ -792,6 +830,9 @@ function renderToolRow(
 			...(typeof start === "number" ? { offset: start } : {}),
 			...(typeof start === "number" && typeof end === "number" ? { limit: end - start + 1 } : {}),
 		};
+	} else if (call.kind === "edit" && created) {
+		renderer = renderers.write;
+		args = { path: displayText(created.path), content: created.content };
 	} else if (call.kind === "edit" && typeof filePath === "string") {
 		renderer = renderers.edit;
 		args = { path: displayText(filePath) };
@@ -808,8 +849,10 @@ function renderToolRow(
 		(webSearch
 			? createWebSearchHeaderComponent(webSearch, theme, expanded)
 			: new Text(formatGenericToolCall(displayText(call.title ?? call.toolCallId), call.rawInput, theme, expanded), 0, 0));
-	const statusColor = isError ? "error" : isPartial ? "border" : "success";
-	const lines = gutter(header, 2, theme.fg(statusColor, "⏺"), width);
+	const bullet = isPartial
+		? (runningBulletOn() ? theme.fg("dim", "⏺") : " ")
+		: theme.fg(isError ? "error" : "success", "⏺");
+	const lines = gutter(header, 2, bullet, width);
 	const showTiming = !renderer;
 	if (previewCollapsed && !expanded) {
 		if (showTiming && durationMs !== undefined && lines.length > 0) {
@@ -825,7 +868,13 @@ function renderToolRow(
 		return lines;
 	}
 	const output = toolOutput(activity);
-	if (output) {
+	if (created) {
+		// Like Pi's own write: `Wrote N lines to <path>` and the numbered file once it finished.
+		const component = isPartial
+			? undefined
+			: renderers.write.renderResult?.({ content: [{ type: "text", text: output }], details: undefined }, { expanded, isPartial }, theme, context);
+		if (component) lines.push(...gutter(component, 5, `  ${theme.fg("dim", "⎿")}`, width));
+	} else if (output) {
 		let component: Component | undefined;
 		if (!renderer) {
 			component = renderGenericResult(output, expanded, isError, durationMs, keyHints, theme);
@@ -857,15 +906,35 @@ function renderToolRow(
 		}
 		lines.push(...gutter(image, 5, `  ${theme.fg("dim", "⎿")}`, width));
 	}
+	// Like Claude Code, a finished edit leads its diff with `Added 3 lines, removed 1 line`.
+	const summary = diffs.length > 0 && !isError ? formatDiffSummary(diffs, theme) : undefined;
+	if (summary) lines.push(...gutter(new Text(summary, 0, 0), 5, `  ${theme.fg("dim", "⎿")}`, width));
 	for (const item of diffs) {
 		const diffBody = renderDiff(item.lines.join("\n"), { filePath: item.path });
 		const showPathHeader = diffs.length > 1 || item.path !== filePath;
 		const text = showPathHeader
 			? `${theme.fg("accent", displayText(item.path))}\n${diffBody}`
 			: diffBody;
-		lines.push(...gutter(new Text(text, 0, 0), 5, `  ${theme.fg("dim", "⎿")}`, width));
+		lines.push(...gutter(new Text(text, 0, 0), 5, summary ? "     " : `  ${theme.fg("dim", "⎿")}`, width));
 	}
 	return lines;
+}
+
+/** `Added 3 lines, removed 1 line` over compact diffs, whose changed lines start with `+` or `-`. */
+function formatDiffSummary(diffs: CompactDiff[], theme: Theme): string {
+	let added = 0;
+	let removed = 0;
+	for (const diff of diffs) {
+		for (const line of diff.lines) {
+			if (line.startsWith("+")) added += 1;
+			else if (line.startsWith("-")) removed += 1;
+		}
+	}
+	const part = (verb: string, count: number) => `${verb} ${theme.bold(String(count))} ${count === 1 ? "line" : "lines"}`;
+	const parts: string[] = [];
+	if (added > 0) parts.push(part("Added", added));
+	if (removed > 0) parts.push(part(parts.length > 0 ? "removed" : "Removed", removed));
+	return theme.fg("muted", parts.length > 0 ? parts.join(", ") : "No changes");
 }
 
 const GENERIC_ARGS_PREVIEW_CHARS = 100;

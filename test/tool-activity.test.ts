@@ -169,6 +169,37 @@ describe("tool activity entries", () => {
 		expect(text).not.toContain("-1 unchanged 0");
 	});
 
+	it("renders a created file as a write, not as an all-added diff", () => {
+		const h = harness();
+		const content = Array.from({ length: 3 }, (_, i) => `line ${i + 1}`).join("\n");
+		h.receive({ ...activity, toolCall: {
+			toolCallId: "create", title: "Running write_to_file", kind: "edit", status: "completed",
+			content: [{ type: "diff", path: "src/new.ts", oldText: null, newText: content }],
+		} });
+		const persisted = h.entry(0).data;
+		expect(persisted.created).toEqual({ path: "src/new.ts", content });
+		expect(persisted.diffs).toBeUndefined();
+		const text = stripTerminalSequences(h.render(h.entry(0), { expanded: false }, theme)!.render(100).join("\n"));
+		// The header and result come from the installed pi's write renderer; at runtime the host pi's is used.
+		expect(text).toMatch(/(?:write |Write\()src\/new\.ts/u);
+		expect(text).not.toContain("Added");
+		expect(text).not.toContain("+1 line 1");
+	});
+
+	it("blinks a running row's bullet between dim and blank", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(0);
+		const h = harness();
+		h.receive({ ...activity, toolCall: { toolCallId: "other-1", title: "Run manage_task", kind: "other", status: "in_progress" } });
+		const row = h.render(h.entry(0), { expanded: false }, theme)!;
+		const on = stripTerminalSequences(row.render(80)[0]!);
+		vi.advanceTimersByTime(500);
+		const off = stripTerminalSequences(row.render(80)[0]!);
+		expect(on).toContain("⏺ Run manage_task");
+		expect(off).not.toContain("⏺");
+		expect(off.indexOf("Run manage_task")).toBe(on.indexOf("Run manage_task"));
+	});
+
 	it("renders file paths, diffs and errors without overflowing narrow widths", () => {
 		const h = harness();
 		h.receive({
@@ -757,7 +788,8 @@ describe("tool activity entries", () => {
 
 	it("renders generic ACP tools (like manage_task) with rawInput args, head-first output preview, timing, and expanded details", () => {
 		vi.useFakeTimers();
-		vi.setSystemTime(new Date("2026-11-24T10:34:39.000Z"));
+		// Starts half a blink interval in, so the running bullet is in its visible phase when sampled.
+		vi.setSystemTime(new Date("2026-11-24T10:34:38.500Z"));
 		const h = harness({ collapseToolOutput: () => true });
 		h.receive({
 			...activity,
@@ -860,7 +892,8 @@ describe("tool activity entries", () => {
 
 	it("renders search_web as clean WebSearch(...) without duplicated query, escaped quotes, or 'on Web'", () => {
 		vi.useFakeTimers();
-		vi.setSystemTime(new Date("2026-11-26T14:32:22.000Z"));
+		// Starts half a blink interval in, so the running bullet is in its visible phase when sampled.
+		vi.setSystemTime(new Date("2026-11-26T14:32:21.500Z"));
 		const h = harness({ collapseToolOutput: () => true });
 		const quotedQuery = '"Rex" "Superlogical" iOS OR TestFlight OR mobile connect server ssh http tailscale';
 		const agyTitle = `${JSON.stringify(quotedQuery)} on Web`;
