@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BackendDiagnostics, describeBackendSilence } from "../src/acp/backend-diagnostics.js";
+import {
+	BackendDiagnostics,
+	describeBackendSilence,
+	HEARTBEAT_FRESH_MS,
+	STREAM_PROGRESS_FRESH_MS,
+} from "../src/acp/backend-diagnostics.js";
 import { formatInferenceHeartbeat, INFERENCE_HEARTBEAT_MS } from "../src/acp/ccpa-relay.mjs";
 
 afterEach(() => vi.useRealTimers());
@@ -27,7 +32,7 @@ describe("backend silence diagnostics", () => {
 		expect(diagnostics.streamingBytes).toBeUndefined();
 	});
 
-	it("stops treating unchanged non-zero heartbeat bytes as active streaming", () => {
+	it("tolerates 60s upstream keepalive intervals while expiring true mid-stream stalls", () => {
 		vi.useFakeTimers();
 		const diagnostics = new BackendDiagnostics();
 		diagnostics.write(`${formatInferenceHeartbeat(1, 2048)}\n`);
@@ -38,19 +43,41 @@ describe("backend silence diagnostics", () => {
 		diagnostics.write(`${formatInferenceHeartbeat(1, 4096)}\n`);
 		expect(diagnostics.streamingBytes).toBe(4096);
 
-		// Repeating identical non-zero bytes (mid-stream stall) must not refresh freshness.
-		vi.advanceTimersByTime(INFERENCE_HEARTBEAT_MS);
-		diagnostics.write(`${formatInferenceHeartbeat(1, 4096)}\n`);
-		expect(diagnostics.streamingBytes).toBe(4096);
-		vi.advanceTimersByTime(INFERENCE_HEARTBEAT_MS * 1.5 + 1);
-		diagnostics.write(`${formatInferenceHeartbeat(1, 4096)}\n`);
+		// Simulate Google upstream 60s SSE keepalive (+56 bytes every 60s) over 3 minutes:
+		// 10s relay heartbeats keep the stream open and each 60s keepalive refreshes progress.
+		let bytes = 4096;
+		for (let round = 0; round < 3; round++) {
+			for (let tick = 0; tick < 5; tick++) {
+				vi.advanceTimersByTime(INFERENCE_HEARTBEAT_MS);
+				diagnostics.write(`${formatInferenceHeartbeat(1, bytes)}\n`);
+				expect(diagnostics.streamingBytes).toBe(bytes);
+			}
+			vi.advanceTimersByTime(INFERENCE_HEARTBEAT_MS);
+			bytes += 56;
+			diagnostics.write(`${formatInferenceHeartbeat(1, bytes)}\n`);
+			expect(diagnostics.streamingBytes).toBe(bytes);
+		}
+
+		// Repeating identical non-zero bytes past STREAM_PROGRESS_FRESH_MS expires as a mid-stream stall.
+		for (let elapsed = INFERENCE_HEARTBEAT_MS; elapsed <= STREAM_PROGRESS_FRESH_MS; elapsed += INFERENCE_HEARTBEAT_MS) {
+			vi.advanceTimersByTime(INFERENCE_HEARTBEAT_MS);
+			diagnostics.write(`${formatInferenceHeartbeat(1, bytes)}\n`);
+			expect(diagnostics.streamingBytes).toBe(bytes);
+		}
+		vi.advanceTimersByTime(1);
+		expect(diagnostics.streamingBytes).toBeUndefined();
+		vi.advanceTimersByTime(INFERENCE_HEARTBEAT_MS - 1);
+		diagnostics.write(`${formatInferenceHeartbeat(1, bytes)}\n`);
 		expect(diagnostics.streamingBytes).toBeUndefined();
 
-		// Subsequent byte progress resumes active streaming.
+		// Subsequent byte progress resumes active streaming, but stopping heartbeats still expires after HEARTBEAT_FRESH_MS.
 		diagnostics.write(`${formatInferenceHeartbeat(1, 8192)}\n`);
 		expect(diagnostics.streamingBytes).toBe(8192);
+		vi.advanceTimersByTime(HEARTBEAT_FRESH_MS + 1);
+		expect(diagnostics.streamingBytes).toBeUndefined();
 
 		// Mid-stream timeout log from ccpa-relay clears streaming and records timeout error.
+		diagnostics.write(`${formatInferenceHeartbeat(1, 8192)}\n`);
 		diagnostics.write(
 			"Antigravity CCPA relay: failed network error (Upstream stream timed out after 120000ms without data) on POST /v1internal:streamGenerateContent?alt=sse\n",
 		);
