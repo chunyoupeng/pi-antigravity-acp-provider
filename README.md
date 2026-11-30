@@ -23,7 +23,7 @@ The provider ID, command name, and config directory are the same as upstream, so
 - **Model & reasoning projection:** collapses Antigravity's effort-qualified ACP model IDs into one Pi model entry; Shift+Tab dynamically selects advertised `low` / `medium` / `high` / `xhigh` tiers via ACP configuration options.
 - **Hybrid tool execution:** core file and shell tools (`read`, `write`, `edit`, `bash`) execute natively through `agy`'s `read_file`, `write_file`, `edit_file`, and `run_command`; all other compatible Pi and extension tools are routed through the authenticated loopback MCP bridge (`pi-bridge`, `pi_` prefix). Bridged tool text over 46 KiB keeps its head inline and saves the full payload to a temporary file; inline images are capped at 512 KiB / 1536px; long-running bridged calls are handed back at 150s before Antigravity's 3-minute MCP deadline and answered on the next prompt.
 - **Compact native tool UI (`extensions/tool-activity.ts`):** renders native file, diff, and shell activity with Pi's built-in renderers, pre-computes compact diffs at ingestion time so session files stay small and redraws stay fast, caches rendered rows, and survives session restore.
-- **Session persistence & lifecycle:** supports ACP protocol v1 via the official TypeScript SDK, streaming, cancellation, usage/quota reporting, persisted session resume/load across Pi restarts, warm connection prewarming, idle binding hibernation (6h default), idle compaction, and 7-day unreferenced history cleanup.
+- **Session persistence & lifecycle:** supports ACP protocol v1 via the official TypeScript SDK, streaming, cancellation, usage/quota reporting, persisted session resume/load across Pi restarts, warm connection prewarming, and 7-day unreferenced history cleanup.
 - **Permission modes:** supports persisted `default`, `auto-edit`, and `yolo` (default) permission modes with a single-use, fail-closed Pi permission broker in prompting modes.
 - **Instruction preservation:** keeps Pi project instructions (including `AGENTS.md` and named prompt sections) separate from truncated conversation history, up to 256 KiB UTF-8.
 
@@ -135,7 +135,6 @@ On first use of a custom `PI_CODING_AGENT_DIR` without a config, an existing con
 | `PI_ANTIGRAVITY_PATCH_AGY` | Set to `0`/`false`/`no`/`off` to disable automatic 544K binary patching |
 | `PI_ANTIGRAVITY_ACP_PROXY` | Override HTTP/HTTPS proxy URL for the ACP child process |
 | `PI_ANTIGRAVITY_ACP_OAUTH_MODE` | Force `manual` or `browser` OAuth flow |
-| `PI_ANTIGRAVITY_IDLE_TIMEOUT_MS` | Override idle ACP binding timeout (default 6 hours) |
 | `PI_ANTIGRAVITY_MODEL_CATALOG_TTL_MS` | Override cached model catalog TTL (default 6 hours) |
 | `PI_ANTIGRAVITY_CCPA_RELAY` | Set to `0`/`false` to disable the local CCPA relay |
 | `PI_ANTIGRAVITY_CCPA_HTTP2` | Set to `0`/`false` to force HTTP/1.1 in the CCPA relay |

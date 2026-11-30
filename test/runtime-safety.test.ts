@@ -1,12 +1,10 @@
 import { normalizeContext, type Context, type Model } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { canCompactBranch } from "../extensions/index.js";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { DecisionLog } from "../src/acp/decision-log.js";
@@ -31,7 +29,6 @@ function setup(
 	mode: PermissionMode = "yolo",
 	store?: AcpSessionStore,
 	decisions?: DecisionLog,
-	idleTimeoutMs?: number,
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-safety-")); roots.push(root);
 	const log = path.join(root, "calls.jsonl"); fs.writeFileSync(log, "");
@@ -40,7 +37,7 @@ function setup(
 		const connection = new AntigravityAcpConnection({ ...options, command: process.execPath,
 			args: [fakeAgent, ...(scenario ? [scenario] : [])], env: { ...process.env, FAKE_AGENT_LOG_FILE: log } });
 		connections.push(connection); return connection;
-	}, mode, store, undefined, undefined, decisions, idleTimeoutMs);
+	}, mode, store, undefined, undefined, decisions);
 	runtimes.push(runtime);
 	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { method: string; prompt?: unknown; mode?: string });
 	return { root, runtime, connections, entries };
@@ -519,7 +516,7 @@ describe("execution error self-healing", () => {
 	});
 });
 
-describe("warm connection pool and idle binding hibernation", () => {
+describe("warm connection pool", () => {
 	it("reuses the connection from discoverModels or prewarm instead of spawning a second ACP process on the first turn", async () => {
 		const { runtime, connections } = setup();
 		const models = await runtime.discoverModels("test-key");
@@ -536,48 +533,6 @@ describe("warm connection pool and idle binding hibernation", () => {
 		const second = await turn(runtime, [user("hello")], "warm-prewarm");
 		expect(second.stopReason).toBe("stop");
 		expect(connections).toHaveLength(2);
-	});
-
-	it("drops an idle persistent binding and clears its saved session record so wake rebuilds via newSession", async () => {
-		const fixture = setup();
-		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
-		const { runtime, connections, entries } = setup(undefined, "yolo", store, undefined, 80);
-
-		const first = await turn(runtime, [user("hello")], "hibernate");
-		expect(first.stopReason).toBe("stop");
-		expect((await runtime.snapshot()).bindings).toBe(1);
-		expect(store.get("hibernate")).toBeDefined();
-
-		await vi.waitFor(async () => {
-			expect((await runtime.snapshot()).bindings).toBe(0);
-			expect(connections[0]?.process.alive).toBe(false);
-		}, { timeout: 2_000 });
-		// Saved session record is cleared on idle so the next turn rebuilds via newSession.
-		expect(store.get("hibernate")).toBeUndefined();
-
-		const second = await turn(runtime, [user("hello"), first, user("after wake", 2)], "hibernate");
-		expect(second.stopReason).toBe("stop");
-		expect(connections).toHaveLength(2);
-		expect((await runtime.snapshot()).processes[0]?.restored).toBe(false);
-		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(2);
-	});
-
-	it("skips idle compaction when the conversation messages fit inside keepRecentTokens", () => {
-		const sm = SessionManager.inMemory();
-		sm.appendMessage({ role: "user", content: [{ type: "text", text: "short prompt" }], timestamp: 1 });
-		sm.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "short reply" }],
-			api: "antigravity-acp",
-			provider: "antigravity-acp",
-			model: "gemini-test",
-			usage: { input: 25_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 25_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-			stopReason: "stop",
-			timestamp: 2,
-		});
-
-		expect(canCompactBranch(sm.getBranch(), 20_000)).toBe(false);
-		expect(canCompactBranch(sm.getBranch(), 1)).toBe(true);
 	});
 });
 

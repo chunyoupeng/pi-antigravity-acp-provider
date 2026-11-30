@@ -72,20 +72,6 @@ const TOOL_BATCH_MS = 100;
  * as a failure. A Pi tool still running before then is handed off instead:
  * the model ends its turn and gets the result as the next prompt. */
 const TOOL_HANDOFF_MS = 150_000;
-/** Default idle timeout before an inactive ACP binding drops its child process
- * and clears its saved session record so the next turn rebuilds via newSession. */
-export const DEFAULT_IDLE_TIMEOUT_MS = 6 * 60 * 60_000;
-/** Minimum context token count required to trigger automatic compaction on idle timeout. */
-export const IDLE_COMPACT_THRESHOLD_TOKENS = 20_000;
-
-function resolveIdleTimeoutMs(): number {
-	const raw = process.env.PI_ANTIGRAVITY_IDLE_TIMEOUT_MS?.trim();
-	if (raw === undefined || raw === "") return DEFAULT_IDLE_TIMEOUT_MS;
-	const parsed = Number(raw);
-	return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_IDLE_TIMEOUT_MS;
-}
-
-
 
 type AntigravityModel = Model<"antigravity-acp">;
 
@@ -158,8 +144,6 @@ interface Binding {
 	pendingErrorChunk: string | undefined;
 	/** Most recent Pi context seen by this binding (initial prompt or continuation). */
 	latestContext: Context | undefined;
-	/** Timer that hibernates an idle persistent binding while retaining its saved session record. */
-	idleTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
 interface WarmConnection {
@@ -170,7 +154,6 @@ interface WarmConnection {
 	apiKey: string | undefined;
 	dangerouslySkipPermissions: boolean;
 	cwd: string;
-	idleTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
 interface PrewarmInFlight {
@@ -244,7 +227,6 @@ export class AntigravityRuntime {
 	private prewarmInFlight: PrewarmInFlight | undefined;
 	private warmReplenishment: boolean;
 	private replenishTimer: ReturnType<typeof setTimeout> | undefined;
-	private onIdleCompact?: (piSessionId: string, contextTokens: number) => void;
 
 	constructor(
 		connectionFactory?: AntigravityConnectionFactory,
@@ -253,7 +235,6 @@ export class AntigravityRuntime {
 		private readonly onToolActivity?: (activity: AcpToolActivity) => void,
 		private readonly toolHandoffMs = TOOL_HANDOFF_MS,
 		decisionLog?: DecisionLog,
-		private readonly idleTimeoutMs = resolveIdleTimeoutMs(),
 	) {
 		this.connectionFactory = connectionFactory ?? ((options) => new AntigravityAcpConnection(options));
 		this.ensureAgent = connectionFactory === undefined;
@@ -261,10 +242,6 @@ export class AntigravityRuntime {
 		this.permissionMode = permissionMode;
 		this.sessionStore = sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.decisions = decisionLog ?? (this.ensureAgent ? new DecisionLog() : undefined);
-	}
-
-	setIdleCompactHandler(handler: (piSessionId: string, contextTokens: number) => void): void {
-		this.onIdleCompact = handler;
 	}
 
 	/** Keep a spare warm process after one is consumed or a session's process dies (on by default for the real agent). */
@@ -298,8 +275,7 @@ export class AntigravityRuntime {
 	 * in the background so the user's first prompt does not pay the cold-start
 	 * process spawn + ACP handshake penalty. */
 	async prewarm(apiKey?: string, signal?: AbortSignal): Promise<void> {
-		const warm = await this.acquireWarmConnection(apiKey, signal);
-		this.scheduleWarmIdleTimer(warm);
+		await this.acquireWarmConnection(apiKey, signal);
 	}
 
 	async discoverModels(apiKey: string | undefined, signal?: AbortSignal): Promise<AcpModelInfo[]> {
@@ -308,11 +284,9 @@ export class AntigravityRuntime {
 		try {
 			const session = warm.session ?? await warm.connection.newSession(warm.cwd, signal);
 			this.assertEpoch(epoch);
-			this.scheduleWarmIdleTimer(warm);
 			return sessionModels(session)?.availableModels ?? [];
 		} catch (error) {
 			if (this.warmConnection === warm) this.warmConnection = undefined;
-			this.clearWarmIdleTimer(warm);
 			await warm.connection.close();
 			throw error;
 		}
@@ -487,7 +461,6 @@ export class AntigravityRuntime {
 			if (this.warmConnection && this.warmConnection.dangerouslySkipPermissions !== skipPermissions) {
 				const staleWarm = this.warmConnection;
 				this.warmConnection = undefined;
-				this.clearWarmIdleTimer(staleWarm);
 				await staleWarm.connection.close();
 			}
 			await Promise.all([...this.resolvedBindings].map(async (binding) => {
@@ -564,15 +537,11 @@ export class AntigravityRuntime {
 	private async closeBindings(): Promise<void> {
 		this.bindingEpoch += 1;
 		this.clearReplenishTimer();
-		if (this.warmConnection) {
-			this.clearWarmIdleTimer(this.warmConnection);
-			this.warmConnection = undefined;
-		}
+		this.warmConnection = undefined;
 		this.prewarmInFlight = undefined;
 		const pending = [...this.bindings.values()];
 		this.bindings.clear();
 		for (const binding of this.resolvedBindings) {
-			this.clearBindingIdleTimer(binding);
 			cancelPermission(binding);
 			cancelPiTools(binding, "Provider shut down before Pi returned the tool result");
 		}
@@ -582,7 +551,6 @@ export class AntigravityRuntime {
 		await Promise.allSettled(
 			pending.map(async (binding) => {
 				const value = await binding;
-				this.clearBindingIdleTimer(value);
 				await Promise.allSettled([
 					value.connection.close(),
 					value.bridge?.close() ?? Promise.resolve(),
@@ -917,15 +885,6 @@ export class AntigravityRuntime {
 			if (this.queues.get(key) === queue) this.queues.delete(key);
 			if (!persistent) {
 				await this.dropBinding(key, binding, "ephemeral turn finished");
-			} else if (
-				!this.disposed &&
-				this.resolvedBindings.has(binding) &&
-				binding.connection.process.alive &&
-				!binding.permission &&
-				binding.pendingTools.size === 0 &&
-				!this.queues.has(key)
-			) {
-				this.scheduleBindingIdleTimer(binding);
 			}
 		}
 	}
@@ -1032,7 +991,6 @@ export class AntigravityRuntime {
 		const existing = this.bindings.get(key);
 		if (existing) {
 			const resolved = await existing;
-			this.clearBindingIdleTimer(resolved);
 			if (activitySessionId) resolved.activitySessionId = activitySessionId;
 			return resolved;
 		}
@@ -1218,7 +1176,6 @@ export class AntigravityRuntime {
 				harnessCheckpointed: false,
 				pendingErrorChunk: undefined,
 				latestContext: undefined,
-				idleTimer: undefined,
 			};
 			binding = createdBinding;
 			this.decide(createdBinding, "bind", {
@@ -1233,7 +1190,6 @@ export class AntigravityRuntime {
 				// Deliberate drops/shutdown remove the binding first; still being resolved here means
 				// the process died under it, and the next turn should not pay a cold start too.
 				const unexpected = this.resolvedBindings.has(createdBinding);
-				this.clearBindingIdleTimer(createdBinding);
 				this.decide(createdBinding, "exit", { code: exit.code ?? undefined, signal: exit.signal ?? undefined });
 				cancelPermission(createdBinding);
 				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result");
@@ -1462,7 +1418,6 @@ export class AntigravityRuntime {
 	}
 
 	private async dropBinding(key: string, binding: Binding, reason: string, removeSaved = false): Promise<void> {
-		this.clearBindingIdleTimer(binding);
 		this.decide(binding, "drop", { reason, removeSaved });
 		const current = this.bindings.get(key);
 		if (current && (await current) === binding && this.bindings.get(key) === current) {
@@ -1488,12 +1443,10 @@ export class AntigravityRuntime {
 				this.warmConnection.dangerouslySkipPermissions === dangerouslySkipPermissions &&
 				this.warmConnection.cwd === cwd
 			) {
-				this.clearWarmIdleTimer(this.warmConnection);
 				return this.warmConnection;
 			}
 			const staleWarm = this.warmConnection;
 			this.warmConnection = undefined;
-			this.clearWarmIdleTimer(staleWarm);
 			await staleWarm.connection.close();
 		}
 		if (this.prewarmInFlight) {
@@ -1509,7 +1462,6 @@ export class AntigravityRuntime {
 			await previousInFlight
 				.then(async (warm) => {
 					if (this.warmConnection === warm) this.warmConnection = undefined;
-					this.clearWarmIdleTimer(warm);
 					await warm.connection.close();
 				})
 				.catch(() => undefined);
@@ -1534,14 +1486,12 @@ export class AntigravityRuntime {
 							apiKey,
 							dangerouslySkipPermissions,
 							cwd,
-							idleTimer: undefined,
 						};
 						this.warmConnection = warm;
 						const warmProcess = connection.process;
 						void warmProcess.exited
 							.then(() => {
 								if (this.warmConnection === warm) {
-									this.clearWarmIdleTimer(warm);
 									this.warmConnection = undefined;
 								}
 							})
@@ -1591,7 +1541,6 @@ export class AntigravityRuntime {
 		const candidate = this.warmConnection;
 		if (!candidate) return undefined;
 		this.warmConnection = undefined;
-		this.clearWarmIdleTimer(candidate);
 		if (
 			candidate.connection.process.alive &&
 			candidate.apiKey === apiKey &&
@@ -1602,27 +1551,6 @@ export class AntigravityRuntime {
 		}
 		await candidate.connection.close();
 		return undefined;
-	}
-
-	private scheduleWarmIdleTimer(warm: WarmConnection): void {
-		this.clearWarmIdleTimer(warm);
-		if (this.idleTimeoutMs <= 0 || this.disposed || this.warmConnection !== warm || !warm.connection.process.alive) {
-			return;
-		}
-		const timer = setTimeout(() => {
-			warm.idleTimer = undefined;
-			if (this.warmConnection !== warm) return;
-			this.warmConnection = undefined;
-			void warm.connection.close().catch(() => undefined);
-		}, this.idleTimeoutMs);
-		timer.unref();
-		warm.idleTimer = timer;
-	}
-
-	private clearWarmIdleTimer(warm: WarmConnection): void {
-		if (!warm.idleTimer) return;
-		clearTimeout(warm.idleTimer);
-		warm.idleTimer = undefined;
 	}
 
 	/** Spawn a spare warm process shortly, unless one already exists or is on its way. */
@@ -1641,41 +1569,6 @@ export class AntigravityRuntime {
 		if (!this.replenishTimer) return;
 		clearTimeout(this.replenishTimer);
 		this.replenishTimer = undefined;
-	}
-
-	private scheduleBindingIdleTimer(binding: Binding): void {
-		this.clearBindingIdleTimer(binding);
-		if (this.idleTimeoutMs <= 0 || this.disposed || !binding.connection.process.alive) return;
-		const timer = setTimeout(() => {
-			binding.idleTimer = undefined;
-			if (
-				this.disposed ||
-				!this.resolvedBindings.has(binding) ||
-				binding.turnCompletion !== undefined ||
-				binding.permission !== undefined ||
-				binding.pendingTools.size > 0 ||
-				this.queues.has(binding.key)
-			) {
-				return;
-			}
-			const piSessionId = binding.piSessionId;
-			const contextTokens = binding.contextTokens ?? 0;
-			void this.dropBinding(binding.key, binding, "idle timeout", true)
-				.then(() => {
-					if (piSessionId && contextTokens > IDLE_COMPACT_THRESHOLD_TOKENS) {
-						this.onIdleCompact?.(piSessionId, contextTokens);
-					}
-				})
-				.catch(() => undefined);
-		}, this.idleTimeoutMs);
-		timer.unref();
-		binding.idleTimer = timer;
-	}
-
-	private clearBindingIdleTimer(binding: Binding): void {
-		if (!binding.idleTimer) return;
-		clearTimeout(binding.idleTimer);
-		binding.idleTimer = undefined;
 	}
 
 	private confirmedMode(binding: Binding): string | undefined {
