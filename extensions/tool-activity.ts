@@ -73,6 +73,10 @@ interface ReadGroup {
 	version: number;
 	sealed: boolean;
 	clicked?: ClickExpansion;
+	/** Monotonic cursor of the row shown in the collapsed rolling slot, so bursts step visibly. */
+	shownIndex: number;
+	/** Timestamp (ms) when `shownIndex` first rendered in the rolling slot. */
+	shownSince?: number;
 }
 
 /** Expanded state for one render: a click on the row wins until the global Ctrl+O state changes. */
@@ -203,7 +207,7 @@ export function registerToolActivity(
 	const attachToReadGroup = (rowId: string, row: ToolRow, owner?: string) => {
 		let group = activeReadGroup;
 		if (!group || group.sealed) {
-			group = { ...(owner !== undefined ? { owner } : {}), rows: [], version: 0, sealed: false };
+			group = { ...(owner !== undefined ? { owner } : {}), rows: [], version: 0, sealed: false, shownIndex: 0 };
 			activeReadGroup = group;
 		}
 		group.rows.push(row);
@@ -317,6 +321,11 @@ export function registerToolActivity(
 			}
 			activeCalls.set(callKey(data), data.rowId);
 		}
+		const restoredAt = Date.now();
+		for (const group of new Set(readGroups.values())) {
+			group.shownIndex = Math.max(0, group.rows.length - 1);
+			group.shownSince = restoredAt;
+		}
 		sealReadGroup();
 	};
 	pi.on("session_start", restore);
@@ -348,11 +357,15 @@ export function registerToolActivity(
 	pi.on("agent_end", () => {
 		sealReadGroup();
 		refreshCollapse();
-		if (collapseFinished) {
-			for (const row of turnRows) {
-				if (isCollapsibleKind(row.latest.toolCall.kind)) {
-					row.previewCollapsed = true;
-				}
+		const endedAt = Date.now();
+		for (const row of turnRows) {
+			if (collapseFinished && isCollapsibleKind(row.latest.toolCall.kind)) {
+				row.previewCollapsed = true;
+			}
+			const group = readGroups.get(row.latest.rowId);
+			if (group) {
+				group.shownIndex = Math.max(0, group.rows.length - 1);
+				group.shownSince = endedAt;
 			}
 		}
 		turnRows.clear();
@@ -372,7 +385,7 @@ export function registerToolActivity(
 			row = { latest: data, owner: entry.id, previewCollapsed: false };
 			rows.set(rowId, row);
 			if (isGroupableKind(data.toolCall.kind)) {
-				const standaloneGroup: ReadGroup = { owner: entry.id, rows: [row], version: 1, sealed: true };
+				const standaloneGroup: ReadGroup = { owner: entry.id, rows: [row], version: 1, sealed: true, shownIndex: 0 };
 				readGroups.set(rowId, standaloneGroup);
 			}
 		}
@@ -387,6 +400,8 @@ export function registerToolActivity(
 					width: number;
 					expanded: boolean;
 					collapsedRows: number;
+					current: ToolRow | undefined;
+					bulletOn: boolean | undefined;
 					elapsedBucket: number | undefined;
 					outputPad: number;
 					lines: string[];
@@ -400,18 +415,25 @@ export function registerToolActivity(
 					return toggleOnClick(event, currentGroup, globalExpanded);
 				},
 				render(width) {
+					const now = Date.now();
 					const expanded = effectiveExpanded(currentGroup.clicked, globalExpanded);
 					const collapsedRows = currentGroup.rows.filter((item) => item.previewCollapsed).length;
+					const current = expanded ? undefined : resolveRollingRow(currentGroup, now);
+					const anyRunning = currentGroup.rows.some((item) => !isFinished(item.latest));
+					const rollingPending = !expanded && current !== undefined && currentGroup.shownIndex < currentGroup.rows.length - 1;
+					const bulletOn = anyRunning || rollingPending ? runningBulletOn(now) : undefined;
 					const running = currentGroup.rows.some(
 						(item) => item.latest.toolCall.kind === "execute" && !isFinished(item.latest),
 					);
-					const elapsedBucket = running ? Math.floor(Date.now() / 1000) : undefined;
+					const elapsedBucket = running ? Math.floor(now / 1000) : undefined;
 					if (
 						cachedGroup &&
 						cachedGroup.version === currentGroup.version &&
 						cachedGroup.width === width &&
 						cachedGroup.expanded === expanded &&
 						cachedGroup.collapsedRows === collapsedRows &&
+						cachedGroup.current === current &&
+						cachedGroup.bulletOn === bulletOn &&
 						cachedGroup.elapsedBucket === elapsedBucket &&
 						cachedGroup.outputPad === outputPad
 					) {
@@ -419,11 +441,11 @@ export function registerToolActivity(
 					}
 					// Even a lone shell command renders as a group ("Ran 1 shell command"), like Claude Code.
 					const lines = padRows(
-						(inner) => renderActivityGroup(currentGroup.rows, { read }, cwd, expanded, keyHints, theme, inner),
+						(inner) => renderActivityGroup(currentGroup.rows, current, bulletOn, cwd, expanded, keyHints, theme, inner),
 						width,
 						outputPad,
 					);
-					cachedGroup = { version: currentGroup.version, width, expanded, collapsedRows, elapsedBucket, outputPad, lines };
+					cachedGroup = { version: currentGroup.version, width, expanded, collapsedRows, current, bulletOn, elapsedBucket, outputPad, lines };
 					return lines;
 				},
 			} satisfies Component;
@@ -708,12 +730,13 @@ const SHELL_PREVIEW_LINES = 4;
 const FILE_CHANGE_PREVIEW_LINES = 10;
 
 /**
- * One `└─ $ command` line plus a short output tail when it is the group's current call or, when expanded, the
- * full native shell result; then each file the command changed with its diff.
+ * One `├─`/`└─ $ command` line plus a short output tail when it is the group's current call or, when expanded,
+ * the full native shell result; then each file the command changed with its diff.
  */
 function renderShellEntry(
 	row: ToolRow,
 	isCurrent: boolean,
+	isLast: boolean,
 	cwd: string,
 	expanded: boolean,
 	keyHints: KeybindingHints,
@@ -739,17 +762,19 @@ function renderShellEntry(
 	} else if (isPartial && entry.observedAt !== undefined) {
 		entryLine += ` ${theme.fg("dim", `(${formatDuration(Date.now() - entry.observedAt)})`)}`;
 	}
-	const lines = gutter(new Text(entryLine, 0, 0), 5, `  ${theme.fg("dim", "└─")}`, width);
+	const branch = `  ${theme.fg("dim", isLast ? "└─" : "├─")}`;
+	const trunk = isLast ? "" : `  ${theme.fg("dim", "│")}`;
+	const lines = gutter(new Text(entryLine, 0, 0), 5, branch, width, trunk);
 	if (output && expanded) {
-		// The duration is already on the `└─` line; the full output follows it as plain text.
+		// The duration is already on the branch line; the full output follows it as plain text.
 		const color = isError ? "error" : "toolOutput";
 		const body = output.split("\n").map((line) => theme.fg(color, line)).join("\n");
-		lines.push(...gutter(new Text(body, 0, 0), 5, "     ", width));
+		lines.push(...gutter(new Text(body, 0, 0), 5, trunk, width, trunk));
 	} else if (output && isCurrent) {
 		const tail = output.split("\n").filter((line) => line.trim().length > 0).slice(-SHELL_PREVIEW_LINES);
 		if (tail.length > 0) {
 			const color = isError ? "error" : "dim";
-			lines.push(...gutter(new Text(tail.map((line) => theme.fg(color, line)).join("\n"), 0, 0), 5, "     ", width));
+			lines.push(...gutter(new Text(tail.map((line) => theme.fg(color, line)).join("\n"), 0, 0), 5, trunk, width, trunk));
 		}
 	}
 	for (const change of entry.fileChanges ?? []) {
@@ -760,14 +785,49 @@ function renderShellEntry(
 			? `\n${theme.fg("muted", `... (${hidden} more lines,`)} ${keyHints.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`
 			: "";
 		const body = `${header}\n${renderDiff(shown.join("\n"), { filePath: change.path })}${hint}`;
-		lines.push(...gutter(new Text(body, 0, 0), 5, "     ", width));
+		lines.push(...gutter(new Text(body, 0, 0), 5, trunk, width, trunk));
 	}
 	return lines;
 }
 
+/** Minimum time each call stays in a collapsed group's rolling slot before the next call replaces it. */
+const ROLLING_DWELL_MS = 500;
+
+/**
+ * Picks the single row shown in a collapsed activity group's rolling slot, holding each call for at least
+ * `ROLLING_DWELL_MS` so fast reads and shell commands remain readable as they step past. Once caught up to
+ * the newest row, falls back to any still-running earlier parallel call; collapses to `undefined` after
+ * `agent_end` sets `previewCollapsed`.
+ */
+function resolveRollingRow(group: ReadGroup, now: number): ToolRow | undefined {
+	const { rows } = group;
+	if (rows.length === 0) return undefined;
+	const lastRow = rows[rows.length - 1]!;
+	const unfinished = [...rows].reverse().find((row) => !isFinished(row.latest));
+	if (!unfinished && lastRow.previewCollapsed) return undefined;
+
+	if (group.shownIndex >= rows.length) group.shownIndex = rows.length - 1;
+	if (group.shownSince === undefined) {
+		group.shownSince = now;
+		return rows[group.shownIndex];
+	}
+	if (now - group.shownSince < ROLLING_DWELL_MS) {
+		return rows[group.shownIndex];
+	}
+	if (group.shownIndex < rows.length - 1) {
+		group.shownIndex += 1;
+		group.shownSince = now;
+		return rows[group.shownIndex];
+	}
+	const current = rows[group.shownIndex]!;
+	if (isFinished(current.latest) && unfinished) return unfinished;
+	return current;
+}
+
 function renderActivityGroup(
 	rows: ToolRow[],
-	renderers: { read: ToolRenderers },
+	current: ToolRow | undefined,
+	bulletOn: boolean | undefined,
 	cwd: string,
 	expanded: boolean,
 	keyHints: KeybindingHints,
@@ -779,23 +839,26 @@ function renderActivityGroup(
 	const hint = !expanded && entries.some(isFinished)
 		? theme.fg("dim", ` (${keyHints.keyText("app.tools.expand")} to expand)`)
 		: "";
-	// No status bullet: the header starts in the assistant text column; failures show on their `└─` line.
-	const lines = gutter(new Text(`${formatActivityHeader(entries, theme)}${hint}`, 0, 0), 2, "", width);
-	// Collapsed, a group lists only its latest call (the latest unfinished one while calls run in parallel),
-	// replaced in place by the next one, so a burst of calls does not scroll the chat. It stays until previews
-	// collapse at agent_end. Failed calls and commands that changed files stay listed.
-	const lastRow = rows[rows.length - 1]!;
-	const current = [...rows].reverse().find((row) => !isFinished(row.latest)) ??
-		(lastRow.previewCollapsed ? undefined : lastRow);
+	// While a call is running (or rolling through queued calls), blink between `dim` ⏺ and blank in the
+	// assistant bullet column, matching standalone tool rows; once settled, leave the gutter blank.
+	const bullet = bulletOn ? theme.fg("dim", "⏺") : "";
+	const lines = gutter(new Text(`${formatActivityHeader(entries, theme)}${hint}`, 0, 0), 2, bullet, width);
+	// Collapsed, a group lists only the rolling `current` call (held for at least ROLLING_DWELL_MS per call),
+	// replaced in place by the next one, so a burst of calls stays readable without scrolling the chat. It stays
+	// until previews collapse at agent_end. Failed calls and commands that changed files stay listed.
 
-	for (const row of rows) {
+	const visibleRows = rows.filter((row) => {
 		const entry = row.latest;
-		if (!expanded && row !== current && entry.toolCall.status !== "failed" && !entry.fileChanges?.length) continue;
+		return expanded || row === current || entry.toolCall.status === "failed" || Boolean(entry.fileChanges?.length);
+	});
+
+	for (const [index, row] of visibleRows.entries()) {
+		const entry = row.latest;
+		const isLast = index === visibleRows.length - 1;
 		if (entry.toolCall.kind === "execute") {
-			lines.push(...renderShellEntry(row, row === current, cwd, expanded, keyHints, theme, width));
+			lines.push(...renderShellEntry(row, row === current, isLast, cwd, expanded, keyHints, theme, width));
 			continue;
 		}
-		const readRenderer = renderers.read;
 		const previewCollapsed = row.previewCollapsed;
 		const call = entry.toolCall;
 		const input = record(call.rawInput);
@@ -804,11 +867,10 @@ function renderActivityGroup(
 			input.AbsolutePath ?? input.absolute_path ?? call.locations?.[0]?.path;
 		const filePath = typeof rawPath === "string" && rawPath.trim() ? formatReadDisplayPath(rawPath, cwd) : displayText(call.title ?? call.toolCallId);
 		const range = formatReadRange(input);
-		const isPartial = call.status !== "completed" && call.status !== "failed";
 		const isError = call.status === "failed";
 		let entryLine = theme.fg("muted", `${filePath}${range}`);
-		const output = toolOutput(entry);
-		if (!expanded && isError) {
+		if (isError) {
+			const output = toolOutput(entry);
 			const firstErrorLine = output
 				.split("\n")
 				.map((line) => line.trim())
@@ -816,33 +878,9 @@ function renderActivityGroup(
 			const summary = firstErrorLine ? truncateToWidth(firstErrorLine, 80, "…") : "error";
 			entryLine += ` ${theme.fg("error", summary)}`;
 		}
-		lines.push(...gutter(new Text(entryLine, 0, 0), 5, `  ${theme.fg("dim", "└─")}`, width));
-
-		if (expanded) {
-			const start = input.StartLine ?? input.start_line ?? input.offset;
-			const end = input.EndLine ?? input.end_line;
-			const args = {
-				...input,
-				path: displayText(typeof rawPath === "string" ? rawPath : filePath),
-				...(typeof start === "number" ? { offset: start } : {}),
-				...(typeof start === "number" && typeof end === "number" ? { limit: end - start + 1 } : {}),
-			};
-			if (output) {
-				const context = {
-					args, toolCallId: call.toolCallId, cwd, expanded: true, isPartial, isError,
-					executionStarted: false, argsComplete: true, showImages: false, durationMs: undefined,
-					outputPad: 0, state: {}, lastComponent: undefined, invalidate() {},
-					keyText: keyHints.keyText, keyHint: keyHints.keyHint,
-				};
-				const component = readRenderer.renderResult?.(
-					{ content: [{ type: "text", text: output }], details: undefined },
-					{ expanded: true, isPartial },
-					theme,
-					context,
-				);
-				if (component) lines.push(...gutter(component, 5, "     ", width));
-			}
-		}
+		const branch = `  ${theme.fg("dim", isLast ? "└─" : "├─")}`;
+		const trunk = isLast ? "" : `  ${theme.fg("dim", "│")}`;
+		lines.push(...gutter(new Text(entryLine, 0, 0), 5, branch, width, trunk));
 
 		if (!previewCollapsed || expanded) {
 			for (const item of call.content ?? []) {
@@ -852,7 +890,7 @@ function renderActivityGroup(
 					image = new Image(item.content.data, item.content.mimeType, { fallbackColor: (text) => theme.fg("muted", text) }, { maxWidthCells: 60 });
 					images.set(item.content, image);
 				}
-				lines.push(...gutter(image, 5, "     ", width));
+				lines.push(...gutter(image, 5, trunk, width, trunk));
 			}
 		}
 	}
@@ -863,8 +901,8 @@ function renderActivityGroup(
 /** A running row's bullet blinks: dim for one interval, blank for the next, like Pi's own tool rows. */
 const RUNNING_BULLET_INTERVAL_MS = 500;
 
-function runningBulletOn(): boolean {
-	return Math.floor(Date.now() / RUNNING_BULLET_INTERVAL_MS) % 2 === 0;
+function runningBulletOn(now = Date.now()): boolean {
+	return Math.floor(now / RUNNING_BULLET_INTERVAL_MS) % 2 === 0;
 }
 
 function renderToolRow(
@@ -1149,15 +1187,24 @@ function renderGenericResult(
 }
 
 /** Match Pi's tool call/result gutters while keeping wrapped lines aligned. */
-function gutter(component: Component, indent: number, marker: string, width: number): string[] {
+function gutter(
+	component: Component,
+	indent: number,
+	marker: string,
+	width: number,
+	continuation = "",
+): string[] {
 	if (width <= 0) return [];
 	indent = Math.min(indent, width - 1);
 	marker = truncateToWidth(marker, indent, "");
+	continuation = truncateToWidth(continuation, indent, "");
+	const firstPrefix = marker + " ".repeat(Math.max(0, indent - visibleWidth(marker)));
+	const restPrefix = continuation + " ".repeat(Math.max(0, indent - visibleWidth(continuation)));
 	const lines = component.render(Math.max(1, width - indent));
 	const start = lines.findIndex((line) => stripTerminalSequences(line).trim().length > 0);
 	if (start < 0) return [];
 	return lines.slice(start).map((line, index) => truncateToWidth(
-		(index === 0 ? marker + " ".repeat(Math.max(0, indent - visibleWidth(marker))) : " ".repeat(indent)) + line,
+		(index === 0 ? firstPrefix : restPrefix) + line,
 		width, "",
 	));
 }
