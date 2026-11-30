@@ -100,8 +100,9 @@ describe("tool activity entries", () => {
 		h.receive(completed());
 		const done = stripTerminalSequences(component!.render(80).join("\n"));
 		expect(done).toContain("Ran 1 shell command ( to expand)");
-		expect(done).not.toContain("└─");
-		expect(done).not.toContain("sixth");
+		// The latest call and its tail stay until previews collapse at agent_end.
+		expect(done).toContain("└─ $ ls -la");
+		expect(done).toContain("sixth");
 		const expanded = stripTerminalSequences(h.render(h.entry(0), { expanded: true }, theme)!.render(80).join("\n"));
 		expect(expanded).toContain("first");
 		expect(expanded).toContain("sixth");
@@ -349,14 +350,14 @@ describe("tool activity entries", () => {
 		});
 		const readText = stripTerminalSequences(h.render(h.entry(3), { expanded: false }, theme)!.render(100).join("\n"));
 		expect(readText).toContain("Read 1 file");
-		expect(readText).not.toContain("└─");
+		expect(readText).toContain("└─ src/missing.ts:10-29");
 		// agy sends no file text; the expanded group lists the path without a redundant "Read N lines" line.
 		const readExpanded = stripTerminalSequences(h.render(h.entry(3), { expanded: true }, theme)!.render(100).join("\n"));
 		expect(readExpanded).toContain("└─ src/missing.ts:10-29");
 		expect(readExpanded).not.toMatch(/Read \d+ lines?/u);
 	});
 
-	it("folds finished execute output and read lists into their headers, keeping edit diffs", () => {
+	it("keeps each group's latest call and output tail visible during the turn and folds them on agent_end, keeping edit diffs", () => {
 		const h = harness({ collapseToolOutput: () => true });
 		h.receive(completed());
 		narrate(h);
@@ -381,11 +382,11 @@ describe("tool activity entries", () => {
 		const readRow = h.render(h.entry(1), { expanded: false }, theme)!;
 		const editRow = h.render(h.entry(2), { expanded: false }, theme)!;
 
-		// Finished calls fold into their group's header at once, before agent_end.
-		expect(stripTerminalSequences(execRow.render(80).join("\n"))).not.toContain("sixth");
-		expect(stripTerminalSequences(readRow.render(80).join("\n"))).not.toContain("└─ src/a.ts:1-5");
+		// During the turn, each group's latest call and the shell output tail are visible.
+		expect(stripTerminalSequences(execRow.render(80).join("\n"))).toContain("sixth");
+		expect(stripTerminalSequences(readRow.render(80).join("\n"))).toContain("└─ src/a.ts:1-5");
 
-		// After agent_end they stay folded; edit diffs stay.
+		// After agent_end, execute folds to its header, the read group to its summary; edit diffs stay.
 		h.emit("agent_end", { type: "agent_end", messages: [] });
 		const collapsedExec = stripTerminalSequences(execRow.render(80).join("\n"));
 		expect(collapsedExec).toContain("Ran 1 shell command");
@@ -429,7 +430,7 @@ describe("tool activity entries", () => {
 
 		const finished = stripTerminalSequences(row.render(80).join("\n"));
 		expect(finished).toContain("Ran 1 shell command");
-		expect(finished).not.toContain("ls -la");
+		expect(finished).toContain("└─ $ ls -la (3.4s)");
 
 		h.emit("agent_end", { type: "agent_end", messages: [] });
 		const collapsed = stripTerminalSequences(row.render(80).join("\n"));
@@ -578,7 +579,7 @@ describe("tool activity entries", () => {
 		const owner = h.render(h.entry(0), { expanded: false }, theme)!;
 		const lone = stripTerminalSequences(owner.render(100).join("\n"));
 		expect(lone).toContain("Ran 1 shell command");
-		expect(lone).not.toContain("└─ $ git status");
+		expect(lone).toContain("└─ $ git status");
 
 		h.receive({
 			...activity,
@@ -591,7 +592,7 @@ describe("tool activity entries", () => {
 
 		const running = stripTerminalSequences(owner.render(100).join("\n"));
 		expect(running).toContain("Running 2 shell commands, read 1 file...");
-		// Only the running call is listed, with its live tail.
+		// Only the running call is listed, with its live tail; it replaced the earlier calls' line.
 		expect(running).not.toContain("└─ $ git status");
 		expect(running).not.toContain("└─ src/a.ts");
 		expect(running).toContain("└─ $ npm test …");
@@ -607,8 +608,8 @@ describe("tool activity entries", () => {
 		expect(failed).toContain("└─ $ npm test … exit 2");
 
 		expect(failed).not.toContain("└─ $ git status");
-		// The tail shows only while the command runs.
-		expect(failed).not.toContain("FAILED_OUTPUT");
+		// The failed command is the latest call, so its tail stays until agent_end.
+		expect(failed).toContain("FAILED_OUTPUT");
 
 		// After agent_end the failed command stays listed.
 		h.emit("agent_end", { type: "agent_end", messages: [] });
@@ -658,7 +659,7 @@ describe("tool activity entries", () => {
 		expect(text).toContain("└─ $ ls -la");
 		expect(text).toContain("clean.txt · Added 1 line, removed 1 line");
 		expect(text).toContain("+2 TWO");
-		expect(text).not.toContain("sixth");
+		expect(text).toContain("sixth");
 
 		// The next command is measured from after the first one.
 		h.receive({ ...activity, toolCall: { ...activity.toolCall, toolCallId: "call-2" }, update: { ...activity.update, toolCallId: "call-2" } });
@@ -767,7 +768,7 @@ describe("tool activity entries", () => {
 		expect(stripTerminalSequences(row.render(80).join("\n"))).toContain("sixth");
 	});
 
-	it("folds finished calls into the group header also when collapseToolOutput is off", () => {
+	it("keeps the group's latest call and its tail listed when collapseToolOutput is off", () => {
 		const h = harness({ collapseToolOutput: () => false });
 		h.receive({
 			...activity,
@@ -779,10 +780,12 @@ describe("tool activity entries", () => {
 			update: { sessionUpdate: "tool_call", toolCallId: "s1", title: "ls -la", kind: "execute", status: "completed" },
 			toolCall: { ...activity.toolCall, toolCallId: "s1", status: "completed", rawOutput: "first\nsixth" },
 		});
+		h.emit("agent_end", { type: "agent_end", messages: [] });
 		const text = stripTerminalSequences(h.render(h.entry(0), { expanded: false }, theme)!.render(100).join("\n"));
 		expect(text).toContain("Read 1 file, ran 1 shell command");
-		expect(text).not.toContain("└─");
-		expect(text).not.toContain("sixth");
+		expect(text).not.toContain("└─ src/a.ts");
+		expect(text).toContain("└─ $ ls -la");
+		expect(text).toContain("sixth");
 	});
 
 	it("starts a new read group when narration text streams between native reads, also after restore", () => {

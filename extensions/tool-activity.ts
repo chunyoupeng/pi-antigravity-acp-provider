@@ -708,11 +708,12 @@ const SHELL_PREVIEW_LINES = 4;
 const FILE_CHANGE_PREVIEW_LINES = 10;
 
 /**
- * One `└─ $ command` line plus a short output tail while it runs or, when expanded, the full native shell
- * result; then each file the command changed with its diff.
+ * One `└─ $ command` line plus a short output tail when it is the group's current call or, when expanded, the
+ * full native shell result; then each file the command changed with its diff.
  */
 function renderShellEntry(
 	row: ToolRow,
+	isCurrent: boolean,
 	cwd: string,
 	expanded: boolean,
 	keyHints: KeybindingHints,
@@ -744,7 +745,7 @@ function renderShellEntry(
 		const color = isError ? "error" : "toolOutput";
 		const body = output.split("\n").map((line) => theme.fg(color, line)).join("\n");
 		lines.push(...gutter(new Text(body, 0, 0), 5, "     ", width));
-	} else if (output && isPartial) {
+	} else if (output && isCurrent) {
 		const tail = output.split("\n").filter((line) => line.trim().length > 0).slice(-SHELL_PREVIEW_LINES);
 		if (tail.length > 0) {
 			const color = isError ? "error" : "dim";
@@ -780,15 +781,18 @@ function renderActivityGroup(
 		: "";
 	// No status bullet: the header starts in the assistant text column; failures show on their `└─` line.
 	const lines = gutter(new Text(`${formatActivityHeader(entries, theme)}${hint}`, 0, 0), 2, "", width);
-	// Collapsed, a group lists only its latest unfinished call, replaced in place by the next one, so a burst
-	// of calls does not scroll the chat. Failed calls and commands that changed files stay listed.
-	const current = [...rows].reverse().find((row) => !isFinished(row.latest));
+	// Collapsed, a group lists only its latest call (the latest unfinished one while calls run in parallel),
+	// replaced in place by the next one, so a burst of calls does not scroll the chat. It stays until previews
+	// collapse at agent_end. Failed calls and commands that changed files stay listed.
+	const lastRow = rows[rows.length - 1]!;
+	const current = [...rows].reverse().find((row) => !isFinished(row.latest)) ??
+		(lastRow.previewCollapsed ? undefined : lastRow);
 
 	for (const row of rows) {
 		const entry = row.latest;
 		if (!expanded && row !== current && entry.toolCall.status !== "failed" && !entry.fileChanges?.length) continue;
 		if (entry.toolCall.kind === "execute") {
-			lines.push(...renderShellEntry(row, cwd, expanded, keyHints, theme, width));
+			lines.push(...renderShellEntry(row, row === current, cwd, expanded, keyHints, theme, width));
 			continue;
 		}
 		const readRenderer = renderers.read;
