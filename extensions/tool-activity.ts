@@ -17,6 +17,7 @@ import { type Component, Image, Text, type TuiMouseEvent, stripTerminalSequences
 import { structuredPatch } from "diff";
 
 import type { AcpToolActivity } from "../src/acp/events.js";
+import { captureWorkspaceBaseline, collectWorkspaceChanges, type WorkspaceBaseline } from "./workspace-changes.js";
 
 export const TOOL_ACTIVITY_ENTRY = "antigravity-acp-tool-activity";
 /** Edits keep their diff after the turn; reads fold into their group's header like shell commands. */
@@ -41,6 +42,8 @@ export interface ToolActivityEntry extends AcpToolActivity {
 	diffs?: CompactDiff[];
 	/** Set instead of `diffs` when the call created one new file. */
 	created?: CreatedFile;
+	/** Files in the git work tree a shell command changed, found by comparing the tree before and after it. */
+	fileChanges?: CompactDiff[];
 	/**
 	 * Set when assistant text streamed between the previous row and this one. ACP turns stream as one
 	 * Pi message, so `message_end` cannot separate read groups; restore uses this flag instead.
@@ -172,6 +175,30 @@ export function registerToolActivity(
 			activeReadGroup.sealed = true;
 			activeReadGroup = undefined;
 		}
+	};
+	/**
+	 * Work tree state before the next native command. agy runs commands itself, so there is no hook before one
+	 * starts: the snapshot is taken at turn start and again whenever a call finishes.
+	 */
+	let baseline: Promise<WorkspaceBaseline | undefined> | undefined;
+	const refreshBaseline = () => {
+		baseline = captureWorkspaceBaseline(cwd);
+	};
+	const attachFileChanges = async (rowId: string, before: Promise<WorkspaceBaseline | undefined>) => {
+		const base = await before;
+		if (!base) return;
+		const changes = await collectWorkspaceChanges(base);
+		const row = rows.get(rowId);
+		if (changes.length === 0 || !row) return;
+		const fileChanges = changes.map((change) => ({
+			path: change.path,
+			lines: computeDiffLines(change.path, change.oldText, change.newText),
+		}));
+		const data: ToolActivityEntry = { ...row.latest, fileChanges };
+		row.latest = data;
+		const group = readGroups.get(rowId);
+		if (group) group.version += 1;
+		pi.appendEntry(TOOL_ACTIVITY_ENTRY, data);
 	};
 	const attachToReadGroup = (rowId: string, row: ToolRow, owner?: string) => {
 		let group = activeReadGroup;
@@ -314,7 +341,10 @@ export function registerToolActivity(
 			sealReadGroup();
 		}
 	});
-	pi.on("agent_start", refreshCollapse);
+	pi.on("agent_start", () => {
+		refreshCollapse();
+		refreshBaseline();
+	});
 	pi.on("agent_end", () => {
 		sealReadGroup();
 		refreshCollapse();
@@ -479,6 +509,7 @@ export function registerToolActivity(
 			}
 		}
 		const startsGroup = row ? row.latest.groupStart === true : textSinceLastRow;
+		const wasFinished = row !== undefined && isFinished(row.latest);
 		const data: ToolActivityEntry = {
 			...compactActivityEntry(activity, rowId, observedAt, durationMs, cwd),
 			...(startsGroup ? { groupStart: true } : {}),
@@ -500,6 +531,12 @@ export function registerToolActivity(
 		}
 		turnRows.add(row);
 		pi.appendEntry(TOOL_ACTIVITY_ENTRY, data);
+		if (finished && !wasFinished) {
+			const before = baseline;
+			// Edits agy made itself are its own rows; the next command is measured from after them.
+			refreshBaseline();
+			if (activity.toolCall.kind === "execute" && before) void attachFileChanges(rowId, before);
+		}
 	};
 }
 
@@ -667,8 +704,21 @@ const MIN_SHOWN_DURATION_MS = 100;
 /** Output lines shown under a grouped shell command while it runs or until its preview collapses. */
 const SHELL_PREVIEW_LINES = 4;
 
-/** One `└─ $ command` line plus a short output tail or, when expanded, the full native shell result. */
-function renderShellEntry(row: ToolRow, expanded: boolean, theme: Theme, width: number): string[] {
+/** Diff lines shown per file a shell command changed, until the group is expanded. */
+const FILE_CHANGE_PREVIEW_LINES = 10;
+
+/**
+ * One `└─ $ command` line plus a short output tail while it runs or, when expanded, the full native shell
+ * result; then each file the command changed with its diff.
+ */
+function renderShellEntry(
+	row: ToolRow,
+	cwd: string,
+	expanded: boolean,
+	keyHints: KeybindingHints,
+	theme: Theme,
+	width: number,
+): string[] {
 	const entry = row.latest;
 	const call = entry.toolCall;
 	const isPartial = !isFinished(entry);
@@ -689,18 +739,27 @@ function renderShellEntry(row: ToolRow, expanded: boolean, theme: Theme, width: 
 		entryLine += ` ${theme.fg("dim", `(${formatDuration(Date.now() - entry.observedAt)})`)}`;
 	}
 	const lines = gutter(new Text(entryLine, 0, 0), 5, `  ${theme.fg("dim", "└─")}`, width);
-	if (!output) return lines;
-	if (expanded) {
+	if (output && expanded) {
 		// The duration is already on the `└─` line; the full output follows it as plain text.
 		const color = isError ? "error" : "toolOutput";
 		const body = output.split("\n").map((line) => theme.fg(color, line)).join("\n");
 		lines.push(...gutter(new Text(body, 0, 0), 5, "     ", width));
-	} else if (isPartial || !row.previewCollapsed) {
+	} else if (output && isPartial) {
 		const tail = output.split("\n").filter((line) => line.trim().length > 0).slice(-SHELL_PREVIEW_LINES);
 		if (tail.length > 0) {
 			const color = isError ? "error" : "dim";
 			lines.push(...gutter(new Text(tail.map((line) => theme.fg(color, line)).join("\n"), 0, 0), 5, "     ", width));
 		}
+	}
+	for (const change of entry.fileChanges ?? []) {
+		const shown = expanded ? change.lines : change.lines.slice(0, FILE_CHANGE_PREVIEW_LINES);
+		const hidden = change.lines.length - shown.length;
+		const header = `${theme.fg("muted", formatReadDisplayPath(change.path, cwd))}${theme.fg("dim", " · ")}${formatDiffSummary([change], theme)}`;
+		const hint = hidden > 0
+			? `\n${theme.fg("muted", `... (${hidden} more lines,`)} ${keyHints.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`
+			: "";
+		const body = `${header}\n${renderDiff(shown.join("\n"), { filePath: change.path })}${hint}`;
+		lines.push(...gutter(new Text(body, 0, 0), 5, "     ", width));
 	}
 	return lines;
 }
@@ -716,16 +775,20 @@ function renderActivityGroup(
 ): string[] {
 	if (rows.length === 0) return [];
 	const entries = rows.map((row) => row.latest);
+	const hint = !expanded && entries.some(isFinished)
+		? theme.fg("dim", ` (${keyHints.keyText("app.tools.expand")} to expand)`)
+		: "";
 	// No status bullet: the header starts in the assistant text column; failures show on their `└─` line.
-	const lines = gutter(new Text(formatActivityHeader(entries, theme), 0, 0), 2, "", width);
+	const lines = gutter(new Text(`${formatActivityHeader(entries, theme)}${hint}`, 0, 0), 2, "", width);
+	// Collapsed, a group lists only its latest unfinished call, replaced in place by the next one, so a burst
+	// of calls does not scroll the chat. Failed calls and commands that changed files stay listed.
+	const current = [...rows].reverse().find((row) => !isFinished(row.latest));
 
 	for (const row of rows) {
 		const entry = row.latest;
-		// During the turn every call is listed; once previews collapse at turn end, successful calls fold
-		// away so a finished group is just its header. Failed calls stay listed.
-		if (row.previewCollapsed && !expanded && entry.toolCall.status === "completed") continue;
+		if (!expanded && row !== current && entry.toolCall.status !== "failed" && !entry.fileChanges?.length) continue;
 		if (entry.toolCall.kind === "execute") {
-			lines.push(...renderShellEntry(row, expanded, theme, width));
+			lines.push(...renderShellEntry(row, cwd, expanded, keyHints, theme, width));
 			continue;
 		}
 		const readRenderer = renderers.read;
