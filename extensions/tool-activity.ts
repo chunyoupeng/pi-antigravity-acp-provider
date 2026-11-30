@@ -421,7 +421,7 @@ export function registerToolActivity(
 					const current = expanded ? undefined : resolveRollingRow(currentGroup, now);
 					const anyRunning = currentGroup.rows.some((item) => !isFinished(item.latest));
 					const rollingPending = !expanded && current !== undefined && currentGroup.shownIndex < currentGroup.rows.length - 1;
-					const bulletOn = anyRunning || rollingPending ? runningBulletOn(now) : undefined;
+					const bulletOn = anyRunning || rollingPending || !currentGroup.sealed ? runningBulletOn(now) : undefined;
 					const running = currentGroup.rows.some(
 						(item) => item.latest.toolCall.kind === "execute" && !isFinished(item.latest),
 					);

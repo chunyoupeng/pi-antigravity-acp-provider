@@ -110,12 +110,17 @@ describe("tool activity entries", () => {
 		expect(offPhase).not.toContain("⏺");
 		expect(offPhase.indexOf("Running 1 shell command...")).toBe(stripTerminalSequences(onPhase).indexOf("Running 1 shell command..."));
 		h.receive(completed());
-		const done = stripTerminalSequences(h.render(h.entry(0), { expanded: false }, theme)!.render(80).join("\n"));
-		expect(done).toContain("Ran 1 shell command ( to expand)");
-		expect(done).not.toContain("⏺");
+		vi.advanceTimersByTime(500);
+		// Still active (unsealed) while waiting for the next tool, text, or agent_end: keeps blinking.
+		const doneStillActive = stripTerminalSequences(h.render(h.entry(0), { expanded: false }, theme)!.render(80).join("\n"));
+		expect(doneStillActive).toContain("⏺ Ran 1 shell command ( to expand)");
 		// The latest call and its tail stay until previews collapse at agent_end.
-		expect(done).toContain("└─ $ ls -la");
-		expect(done).toContain("sixth");
+		expect(doneStillActive).toContain("└─ $ ls -la");
+		expect(doneStillActive).toContain("sixth");
+		narrate(h);
+		const doneSealed = stripTerminalSequences(h.render(h.entry(0), { expanded: false }, theme)!.render(80).join("\n"));
+		expect(doneSealed).toContain("Ran 1 shell command ( to expand)");
+		expect(doneSealed).not.toContain("⏺");
 		const expanded = stripTerminalSequences(h.render(h.entry(0), { expanded: true }, theme)!.render(80).join("\n"));
 		expect(expanded).toContain("first");
 		expect(expanded).toContain("sixth");
