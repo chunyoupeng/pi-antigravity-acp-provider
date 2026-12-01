@@ -5,7 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import { resolveConfigRoot } from "../config.js";
-import { resolveAntigravityAcpLaunch } from "./antigravity.js";
+import { type AgyCliAgent, resolveAntigravityAcpLaunch } from "./antigravity.js";
 import { redact } from "./errors.js";
 import { applyAcpProxyEnvironment } from "./proxy.js";
 const STDERR_LIMIT = 16 * 1024;
@@ -23,6 +23,8 @@ export interface AntigravityProcessOptions {
 	args?: string[];
 	env?: NodeJS.ProcessEnv;
 	dangerouslySkipPermissions?: boolean;
+	/** Custom agy agent for the real server (ignored with `command`/`entryPath`). */
+	agent?: AgyCliAgent;
 	/** Appends the child's redacted stderr here. Defaults to
 	 * `resolveServerLogPath()` for the real server and to no log otherwise. */
 	logPath?: string;
@@ -155,6 +157,7 @@ export class AntigravityProcess {
 				: resolveAntigravityAcpLaunch({
 						...(options.dangerouslySkipPermissions !== undefined ? { dangerouslySkipPermissions: options.dangerouslySkipPermissions } : {}),
 						...(options.env !== undefined ? { env: options.env } : {}),
+						...(options.agent !== undefined ? { agent: options.agent } : {}),
 					});
 			if (!options.entryPath) logPath ??= resolveServerLogPath();
 			command = nodeBinary;

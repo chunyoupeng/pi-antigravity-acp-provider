@@ -26,6 +26,7 @@ import path from "node:path";
 import {
 	clearKeychainCredentials,
 	inspectAntigravityAuth,
+	type AgyCliAgent,
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.js";
 import {
@@ -235,6 +236,8 @@ export class AntigravityRuntime {
 		private readonly onToolActivity?: (activity: AcpToolActivity) => void,
 		private readonly toolHandoffMs = TOOL_HANDOFF_MS,
 		decisionLog?: DecisionLog,
+		/** Which agy custom agent every spawned process runs; narrow its native tools to keep the model off shell/writes. */
+		private readonly agent?: AgyCliAgent,
 	) {
 		this.connectionFactory = connectionFactory ?? ((options) => new AntigravityAcpConnection(options));
 		this.ensureAgent = connectionFactory === undefined;
@@ -1613,7 +1616,7 @@ export class AntigravityRuntime {
 
 	private createConnection(options: AntigravityConnectionOptions): AntigravityAcpConnection {
 		this.assertActive();
-		const connection = this.connectionFactory(options);
+		const connection = this.connectionFactory(this.agent ? { ...options, agent: this.agent } : options);
 		this.activeConnections.add(connection);
 		void connection.process.exited.then(() => this.activeConnections.delete(connection)).catch(() => undefined);
 		return connection;

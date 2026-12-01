@@ -30,15 +30,27 @@ export const AGY_CLI_NATIVE_TOOLS = [
 	"generate_image",
 ] as const;
 
+/** The custom agent `agy acp --agent` runs: its name (a directory under agy's
+ * agents dir) and the native tools it keeps. Embedders that must not let the
+ * model run shell or write files (e.g. an ops bot whose side effects go through
+ * approved Pi tools) pass a narrower list; Pi's MCP bridge works either way. */
+export interface AgyCliAgent {
+	name: string;
+	tools: readonly string[];
+}
+
+export const DEFAULT_AGY_CLI_AGENT: AgyCliAgent = { name: AGY_CLI_AGENT_NAME, tools: AGY_CLI_NATIVE_TOOLS };
+
 // Keep Antigravity's <identity> header in custom agent.md: CCPA enforces it
 // server-side and returns HTTP 429 RESOURCE_EXHAUSTED when it is omitted.
-const AGY_CLI_AGENT_MARKDOWN = `---
-name: ${AGY_CLI_AGENT_NAME}
-description: Minimal Antigravity ACP agent for Pi (native file, shell, web search, and image tools plus Pi MCP bridge)
+function agyCliAgentMarkdown(agent: AgyCliAgent): string {
+	return `---
+name: ${agent.name}
+description: Minimal Antigravity ACP agent for Pi (native ${agent.tools.join(", ")} plus Pi MCP bridge)
 mainAgent: true
 excludeDefaultComponents: true
 tools:
-${AGY_CLI_NATIVE_TOOLS.map((tool) => `  - ${tool}`).join("\n")}
+${agent.tools.map((tool) => `  - ${tool}`).join("\n")}
 ---
 <identity>
 You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.
@@ -46,6 +58,7 @@ You are working with a USER to solve their task.
 The USER will send you requests, which you must always prioritize addressing.
 </identity>
 `;
+}
 
 export interface AntigravityLaunch {
 	command: string;
@@ -57,6 +70,8 @@ export interface AntigravityLaunch {
 
 export interface AntigravityLaunchOptions {
 	dangerouslySkipPermissions?: boolean;
+	/** Defaults to {@link DEFAULT_AGY_CLI_AGENT}. */
+	agent?: AgyCliAgent;
 	env?: NodeJS.ProcessEnv;
 }
 
@@ -67,22 +82,38 @@ export function resolveAgyCliAppDataDir(env: NodeJS.ProcessEnv = process.env): s
 	return path.join(base, "antigravity-cli");
 }
 
-/** Ensures the minimal custom agent definition exists in `agy`'s global agents
- * directory so `agy acp --agent pi-acp-bridge` disables default prompts/tools
- * while keeping native file/shell tools and Pi's HTTP MCP bridge. */
-export function ensureAgyCliCustomAgent(env: NodeJS.ProcessEnv = process.env): string {
-	const agentDir = path.join(resolveAgyCliAppDataDir(env), "agents", AGY_CLI_AGENT_NAME);
+/** Ensures the custom agent definition exists in `agy`'s global agents
+ * directory so `agy acp --agent <name>` disables default prompts/tools while
+ * keeping only the listed native tools and Pi's HTTP MCP bridge. */
+export function ensureAgyCliCustomAgent(
+	env: NodeJS.ProcessEnv = process.env,
+	agent: AgyCliAgent = DEFAULT_AGY_CLI_AGENT,
+): string {
+	assertAgyCliAgent(agent);
+	const markdown = agyCliAgentMarkdown(agent);
+	const agentDir = path.join(resolveAgyCliAppDataDir(env), "agents", agent.name);
 	const agentFile = path.join(agentDir, "agent.md");
 	try {
-		if (fs.readFileSync(agentFile, "utf8") === AGY_CLI_AGENT_MARKDOWN) return agentFile;
+		if (fs.readFileSync(agentFile, "utf8") === markdown) return agentFile;
 	} catch {
 		// Missing or unreadable; write below.
 	}
 	fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
 	const temporary = `${agentFile}.${process.pid}.${Date.now()}.tmp`;
-	fs.writeFileSync(temporary, AGY_CLI_AGENT_MARKDOWN, { mode: 0o600 });
+	fs.writeFileSync(temporary, markdown, { mode: 0o600 });
 	fs.renameSync(temporary, agentFile);
 	return agentFile;
+}
+
+// The name becomes a directory and a CLI argument. An empty tool list would
+// render `tools:` as YAML null, which agy may read as "all default tools".
+function assertAgyCliAgent(agent: AgyCliAgent): void {
+	if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(agent.name)) {
+		throw new AntigravityAcpError("invalid_input", `Invalid agy agent name '${agent.name}': use lowercase letters, digits and dashes`);
+	}
+	if (agent.tools.length === 0 || agent.tools.some((tool) => !/^[a-z_]+$/u.test(tool))) {
+		throw new AntigravityAcpError("invalid_input", `agy agent '${agent.name}' needs at least one native tool name (lowercase snake_case)`);
+	}
 }
 
 function buildAgyCliLaunch(
@@ -90,7 +121,8 @@ function buildAgyCliLaunch(
 	source: AntigravityLaunch["source"],
 	options: AntigravityLaunchOptions,
 ): AntigravityLaunch {
-	ensureAgyCliCustomAgent(options.env);
+	const agent = options.agent ?? DEFAULT_AGY_CLI_AGENT;
+	ensureAgyCliCustomAgent(options.env, agent);
 	const resolved = resolvePatchedAgyBinary(officialCommand, {
 		...(options.env !== undefined ? { env: options.env } : {}),
 	});
@@ -98,7 +130,7 @@ function buildAgyCliLaunch(
 		"acp",
 		"--process-per-session",
 		"--agent",
-		AGY_CLI_AGENT_NAME,
+		agent.name,
 		"--disable-telemetry",
 	];
 	if (options.dangerouslySkipPermissions) args.push("--dangerously-skip-permissions");
