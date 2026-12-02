@@ -1932,6 +1932,7 @@ export function isSyntheticExecutionErrorChunk(delta: string): boolean {
 		trimmed === "Internal error encountered." ||
 		trimmed === "Bad Gateway: Failed to connect to backend API" ||
 		trimmed === "The model is currently unreachable." ||
+		/^(?:⚠\s*)?NOT_FOUND \(code 404\): Requested entity was not found\.?$/u.test(trimmed) ||
 		trimmed.startsWith("Agent execution error:") ||
 		trimmed.startsWith("Agent connection was lost and could not be re-established:")
 	);

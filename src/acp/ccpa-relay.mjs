@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import zlib from "node:zlib";
 
 export const CCPA_BASE_URL_ENV = "AGY_ACP_CCPA_BASE_URL";
 /** While a streamed model response is open, the relay logs a heartbeat this often. */
@@ -483,36 +484,86 @@ export function createUpstreamAgent(upstreamUrl, env = process.env, agentOptions
 	return new https.Agent(mergedOptions);
 }
 
+function decodeErrorBodyText(body, headers) {
+	if (!body || body.length === 0) return "";
+	let raw = Buffer.isBuffer(body) ? body : Buffer.from(body);
+	const encoding = String(headers?.["content-encoding"] ?? "").split(",")[0]?.trim().toLowerCase();
+	if (encoding === "gzip" || encoding === "x-gzip") {
+		try {
+			raw = zlib.gunzipSync(raw, { maxOutputLength: MAX_ERROR_BODY_BYTES });
+		} catch {
+			return "";
+		}
+	} else if (encoding === "deflate") {
+		try {
+			raw = zlib.inflateSync(raw, { maxOutputLength: MAX_ERROR_BODY_BYTES });
+		} catch {
+			return "";
+		}
+	} else if (encoding === "br") {
+		try {
+			raw = zlib.brotliDecompressSync(raw, { maxOutputLength: MAX_ERROR_BODY_BYTES });
+		} catch {
+			return "";
+		}
+	}
+	return raw.toString("utf8");
+}
+
+function parseUpstreamErrorPayload(text) {
+	const trimmed = text.trim();
+	const payload = trimmed.startsWith("data:")
+		? (trimmed.split(/\r?\n/, 1)[0] ?? "").slice(5).trim()
+		: trimmed;
+	if (!payload.startsWith("{") && !payload.startsWith("[")) return undefined;
+	try {
+		const parsed = JSON.parse(payload);
+		const item = Array.isArray(parsed) ? parsed[0] : parsed;
+		const err = item?.error ?? item?.response?.error;
+		if (!err || typeof err !== "object") return undefined;
+		return {
+			code: Number(err.code),
+			status: typeof err.status === "string" ? err.status : undefined,
+			message: typeof err.message === "string" ? err.message : undefined,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function isTransientNotFoundMessage(message) {
+	return typeof message === "string" && /Requested entity was not found/i.test(message);
+}
+
+function isRetryableNotFoundBody(body, headers) {
+	const text = decodeErrorBodyText(body, headers);
+	if (!text) return false;
+	const err = parseUpstreamErrorPayload(text);
+	if (err) return isTransientNotFoundMessage(err.message);
+	return isTransientNotFoundMessage(text);
+}
+
 function isRetryableSseErrorChunk(chunk) {
 	const text = chunk.toString("utf8").trimStart();
 	if (!text.startsWith("data:")) return undefined;
-	const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
-	const payload = firstLine.slice(5).trim();
-	if (!payload.startsWith("{")) return undefined;
-	try {
-		const parsed = JSON.parse(payload);
-		const code = Number(parsed?.error?.code ?? parsed?.response?.error?.code);
-		if (RETRYABLE_STATUS_CODES.has(code)) return code;
-	} catch {
-		// Not a complete single-line JSON error object.
-	}
+	const err = parseUpstreamErrorPayload(text);
+	if (!err) return undefined;
+	if (RETRYABLE_STATUS_CODES.has(err.code)) return err.code;
+	if (err.code === 404 && isTransientNotFoundMessage(err.message)) return 404;
 	return undefined;
 }
 
 /** Only fixed, recognized error reasons may enter diagnostics. Never log an
  * arbitrary response body: it may contain request text or credentials. */
-function upstreamErrorHint(body) {
-	if (!body) return "";
-	try {
-		const text = body.toString("utf8").trim().replace(/^data:\s*/, "");
-		const parsed = JSON.parse(text);
-		const message = parsed?.error?.message ?? parsed?.response?.error?.message;
-		if (typeof message !== "string") return "";
-		if (/No capacity available/i.test(message)) return " (No capacity available)";
-		if (/The model is currently unreachable/i.test(message)) return " (The model is currently unreachable)";
-	} catch {
-		// Unknown/non-JSON error bodies leave the actual HTTP status intact.
-	}
+function upstreamErrorHint(body, headers) {
+	const text = decodeErrorBodyText(body, headers);
+	if (!text) return "";
+	const err = parseUpstreamErrorPayload(text);
+	const message = err ? err.message : text;
+	if (typeof message !== "string") return "";
+	if (/No capacity available/i.test(message)) return " (No capacity available)";
+	if (/The model is currently unreachable/i.test(message)) return " (The model is currently unreachable)";
+	if (isTransientNotFoundMessage(message)) return " (Requested entity was not found)";
 	return "";
 }
 
@@ -1154,7 +1205,7 @@ export async function startCcpaRelay(options = {}) {
 			}
 
 			const reason = outcome.kind === "http_error"
-				? `HTTP ${outcome.statusCode}${upstreamErrorHint(outcome.body)}`
+				? `HTTP ${outcome.statusCode}${upstreamErrorHint(outcome.body, outcome.headers)}`
 				: `network error (${outcome.error?.message ?? "unknown"})`;
 			if (attempt <= maxRetries) {
 				const delayMs = baseDelayMs * 2 ** (attempt - 1);
@@ -1323,15 +1374,25 @@ function attemptUpstreamRequest({
 				if (statusCode !== 200) {
 					stream?.end();
 				}
-				if (RETRYABLE_STATUS_CODES.has(statusCode)) {
+				if (RETRYABLE_STATUS_CODES.has(statusCode) || statusCode === 404) {
 					clearFirstByteTimer();
 					const errBody = await readErrorBody(upRes);
-					finish({
-						kind: "http_error",
-						statusCode,
-						headers: upRes.headers,
-						body: errBody,
-					});
+					if (statusCode !== 404 || isRetryableNotFoundBody(errBody, upRes.headers)) {
+						finish({
+							kind: "http_error",
+							statusCode,
+							headers: upRes.headers,
+							body: errBody,
+						});
+						return;
+					}
+					if (!isClientClosed() && !clientRes.headersSent) {
+						const outHeaders = sanitizeResponseHeaders(upRes.headers);
+						outHeaders["content-length"] = String(errBody.length);
+						clientRes.writeHead(statusCode, outHeaders);
+						clientRes.end(errBody);
+					}
+					finish({ kind: "completed" });
 					return;
 				}
 
@@ -1728,15 +1789,24 @@ function attemptUpstreamHttp2Request({
 			if (statusCode !== 200) {
 				stream?.end();
 			}
-			if (RETRYABLE_STATUS_CODES.has(statusCode)) {
+			if (RETRYABLE_STATUS_CODES.has(statusCode) || statusCode === 404) {
 				clearFirstByteTimer();
 				const errBody = await readStreamErrorBody();
-				finish({
-					kind: "http_error",
-					statusCode,
-					headers: responseHeaders,
-					body: errBody,
-				});
+				if (statusCode !== 404 || isRetryableNotFoundBody(errBody, responseHeaders)) {
+					finish({
+						kind: "http_error",
+						statusCode,
+						headers: responseHeaders,
+						body: errBody,
+					});
+					return;
+				}
+				if (!isClientClosed() && !clientRes.headersSent) {
+					const outHeaders = { ...responseHeaders, "content-length": String(errBody.length) };
+					clientRes.writeHead(statusCode, outHeaders);
+					clientRes.end(errBody);
+				}
+				finish({ kind: "completed" });
 				return;
 			}
 

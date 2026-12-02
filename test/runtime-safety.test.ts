@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { DecisionLog } from "../src/acp/decision-log.js";
-import { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from "../src/runtime.js";
+import { AntigravityRuntime, isSyntheticExecutionErrorChunk, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from "../src/runtime.js";
 import type { PermissionMode } from "../src/config.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
 import { MAX_PROMPT_BYTES } from "../src/stream/context.js";
@@ -513,6 +513,12 @@ describe("execution error self-healing", () => {
 		expect(failed.content).toEqual([{ type: "text", text: "Partial reply" }]);
 		expect(connections).toHaveLength(1);
 		expect(store.get("midstream")).toBeUndefined();
+	});
+
+	it("recognizes transient NOT_FOUND (code 404) warning chunks as synthetic execution errors", () => {
+		expect(isSyntheticExecutionErrorChunk("⚠ NOT_FOUND (code 404): Requested entity was not found.")).toBe(true);
+		expect(isSyntheticExecutionErrorChunk("NOT_FOUND (code 404): Requested entity was not found.")).toBe(true);
+		expect(isSyntheticExecutionErrorChunk("The API returned NOT_FOUND (code 404) when querying the endpoint.")).toBe(false);
 	});
 });
 

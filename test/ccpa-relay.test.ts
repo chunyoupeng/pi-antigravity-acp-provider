@@ -6,6 +6,7 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
@@ -783,5 +784,153 @@ describe("CCPA Keep-Alive and Retry Relay", () => {
 		}
 		expect(requestCount).toBe(5);
 		expect(h2Sessions).toBe(1);
+	});
+
+	it("retries transient HTTP 404 NOT_FOUND (plain, gzipped, and initial SSE) with exponential backoff but passes through unrelated 404s", async () => {
+		const logs: string[] = [];
+		let attempts = 0;
+		const notFoundPayload = JSON.stringify({
+			error: { code: 404, message: "Requested entity was not found.", status: "NOT_FOUND" },
+		});
+		const upstream = http.createServer((req, res) => {
+			attempts += 1;
+			if (req.url?.includes("real-404")) {
+				res.writeHead(404, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: { code: 404, message: "Route not found", status: "NOT_FOUND" } }));
+				return;
+			}
+			if (attempts === 1) {
+				res.writeHead(404, { "content-type": "application/json" });
+				res.end(notFoundPayload);
+				return;
+			}
+			if (attempts === 2) {
+				const gz = zlib.gzipSync(notFoundPayload);
+				res.writeHead(404, { "content-type": "application/json", "content-encoding": "gzip" });
+				res.end(gz);
+				return;
+			}
+			if (attempts === 3) {
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.end(`data: ${notFoundPayload}\n\n`);
+				return;
+			}
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.end('data: {"response":{"recoveredFrom404":true}}\n\n');
+		});
+		const { port } = await listenServer(upstream);
+
+		const relay = await startCcpaRelay({
+			upstreamUrl: `http://127.0.0.1:${port}`,
+			maxRetries: 4,
+			baseDelayMs: 5,
+			onLog: (msg) => logs.push(msg),
+		});
+		relays.push(relay);
+
+		// Unrelated 404 is forwarded immediately without retrying.
+		const realNotFound = await fetch(`${relay.baseUrl}/v1internal:generateContent?real-404=1`, {
+			method: "POST",
+			body: "{}",
+		});
+		expect(realNotFound.status).toBe(404);
+		expect(await realNotFound.text()).toContain("Route not found");
+		expect(attempts).toBe(1);
+		expect(logs).toHaveLength(0);
+
+		// Transient NOT_FOUND (plain JSON, gzipped JSON, and initial SSE 404) retries with exponential backoff.
+		attempts = 0;
+		const recovered = await fetch(`${relay.baseUrl}/v1internal:streamGenerateContent?alt=sse`, {
+			method: "POST",
+			body: "{}",
+		});
+		expect(recovered.status).toBe(200);
+		expect(await recovered.text()).toContain('"recoveredFrom404":true');
+		expect(attempts).toBe(4);
+		expect(logs).toHaveLength(3);
+		expect(logs[0]).toContain("transient HTTP 404 (Requested entity was not found)");
+		expect(logs[0]).toContain("attempt 1/5); retrying in 5ms");
+		expect(logs[1]).toContain("transient HTTP 404 (Requested entity was not found)");
+		expect(logs[1]).toContain("attempt 2/5); retrying in 10ms");
+		expect(logs[2]).toContain("transient HTTP 404 (Requested entity was not found)");
+		expect(logs[2]).toContain("attempt 3/5); retrying in 20ms");
+	});
+
+	it("retries transient HTTP 404 NOT_FOUND over HTTP/2 and forwards exhausted 404s", async () => {
+		const { keyPath, certPath } = createSelfSignedCert();
+		const logs: string[] = [];
+		let attempts = 0;
+		const notFoundPayload = JSON.stringify({
+			error: { code: 404, message: "Requested entity was not found.", status: "NOT_FOUND" },
+		});
+		const h2Upstream = http2.createSecureServer(
+			{ key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
+			(req, res) => {
+				attempts += 1;
+				req.resume();
+				req.on("end", () => {
+					if (req.url?.includes("always-404")) {
+						res.writeHead(404, { "content-type": "application/json" });
+						res.end(notFoundPayload);
+						return;
+					}
+					if (req.url?.includes("other-404")) {
+						res.writeHead(404, { "content-type": "application/json" });
+						res.end('{"error":{"code":404,"message":"Method not found"}}');
+						return;
+					}
+					if (attempts <= 2) {
+						res.writeHead(404, { "content-type": "application/json" });
+						res.end(notFoundPayload);
+						return;
+					}
+					res.writeHead(200, { "content-type": "text/event-stream" });
+					res.end('data: {"response":{"h2Recovered":true}}\n\n');
+				});
+			},
+		);
+		const { port } = await listenServer(h2Upstream);
+
+		const relay = await startCcpaRelay({
+			upstreamUrl: `https://127.0.0.1:${port}`,
+			env: { SSL_CERT_FILE: certPath, NO_PROXY: "127.0.0.1" },
+			maxRetries: 2,
+			baseDelayMs: 5,
+			onLog: (msg) => logs.push(msg),
+		});
+		relays.push(relay);
+
+		const ok = await fetch(`${relay.baseUrl}/v1internal:streamGenerateContent?alt=sse`, {
+			method: "POST",
+			body: "{}",
+		});
+		expect(ok.status).toBe(200);
+		expect(await ok.text()).toContain('"h2Recovered":true');
+		expect(attempts).toBe(3);
+		expect(logs).toHaveLength(2);
+		expect(logs[0]).toContain("transient HTTP 404 (Requested entity was not found)");
+
+		// Unrelated 404 over HTTP/2 passes straight through without retrying.
+		attempts = 0;
+		const other = await fetch(`${relay.baseUrl}/v1internal:generateContent?other-404=1`, {
+			method: "POST",
+			body: "{}",
+		});
+		expect(other.status).toBe(404);
+		expect(await other.text()).toContain("Method not found");
+		expect(attempts).toBe(1);
+
+		// Persistent NOT_FOUND exhausts retries, logs failure, and forwards the upstream 404 response.
+		attempts = 0;
+		logs.length = 0;
+		const exhausted = await fetch(`${relay.baseUrl}/v1internal:streamGenerateContent?always-404=1`, {
+			method: "POST",
+			body: "{}",
+		});
+		expect(exhausted.status).toBe(404);
+		expect(await exhausted.text()).toContain("Requested entity was not found.");
+		expect(attempts).toBe(3);
+		expect(logs.at(-1)).toContain("failed HTTP 404 (Requested entity was not found)");
+		expect(logs.at(-1)).toContain("attempt 3/3");
 	});
 });

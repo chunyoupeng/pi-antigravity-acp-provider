@@ -89,6 +89,7 @@ describe("backend silence diagnostics", () => {
 		["HTTP 503 (No capacity available)", "HTTP 503: model capacity unavailable on the server"],
 		["HTTP 503", "HTTP 503: service unavailable"],
 		["HTTP 503 (The model is currently unreachable)", "HTTP 503: model currently unreachable"],
+		["HTTP 404 (Requested entity was not found)", "HTTP 404: requested resource not found"],
 		["HTTP 500", "HTTP 500: internal server error"],
 		["HTTP 502", "HTTP 502: bad gateway"],
 		["HTTP 504", "HTTP 504: gateway timeout"],
