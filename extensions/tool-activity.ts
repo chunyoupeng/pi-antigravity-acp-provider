@@ -65,6 +65,7 @@ interface ToolRow {
 	owner?: string;
 	previewCollapsed: boolean;
 	clicked?: ClickExpansion;
+	hovered?: boolean;
 }
 
 interface ReadGroup {
@@ -73,6 +74,7 @@ interface ReadGroup {
 	version: number;
 	sealed: boolean;
 	clicked?: ClickExpansion;
+	hovered?: boolean;
 	/** Monotonic cursor of the row shown in the collapsed rolling slot, so bursts step visibly. */
 	shownIndex: number;
 	/** Timestamp (ms) when `shownIndex` first rendered in the rolling slot. */
@@ -85,16 +87,31 @@ function effectiveExpanded(clicked: ClickExpansion | undefined, globalExpanded: 
 }
 
 /**
- * Full-screen Pi forwards a plain left click to the row under the pointer. Toggle that row like Pi's own
- * tool rows do; returning `handled` makes the TUI redraw.
+ * Full-screen Pi forwards mouse move/leave/click events to the row under the pointer.
+ * Hover brightens collapsed rows without redrawing on intra-row motion; left click toggles expansion.
  */
-function toggleOnClick(
+function handleCollapsibleMouse(
 	event: TuiMouseEvent,
-	target: { clicked?: ClickExpansion },
+	target: { clicked?: ClickExpansion; hovered?: boolean },
 	globalExpanded: boolean,
-): { handled: true } | undefined {
+	canHover: boolean,
+): { handled: true; render?: boolean } | undefined {
+	const type = event.type as string;
+	if (type === "move") {
+		if (!canHover || effectiveExpanded(target.clicked, globalExpanded)) return undefined;
+		if (target.hovered) return { handled: true, render: false };
+		target.hovered = true;
+		return { handled: true, render: true };
+	}
+	if (type === "leave") {
+		if (!target.hovered) return { handled: true, render: false };
+		target.hovered = false;
+		return { handled: true, render: true };
+	}
 	if (event.type !== "click" || event.button !== "left") return undefined;
-	target.clicked = { expanded: !effectiveExpanded(target.clicked, globalExpanded), global: globalExpanded };
+	const nextExpanded = !effectiveExpanded(target.clicked, globalExpanded);
+	target.clicked = { expanded: nextExpanded, global: globalExpanded };
+	if (nextExpanded) target.hovered = false;
 	return { handled: true };
 }
 
@@ -399,6 +416,7 @@ export function registerToolActivity(
 					version: number;
 					width: number;
 					expanded: boolean;
+					hovered: boolean;
 					collapsedRows: number;
 					current: ToolRow | undefined;
 					bulletOn: boolean | undefined;
@@ -412,11 +430,17 @@ export function registerToolActivity(
 					cachedGroup = undefined;
 				},
 				handleMouse(event: TuiMouseEvent) {
-					return toggleOnClick(event, currentGroup, globalExpanded);
+					return handleCollapsibleMouse(
+						event,
+						currentGroup,
+						globalExpanded,
+						currentGroup.rows.some((item) => isFinished(item.latest)),
+					);
 				},
 				render(width) {
 					const now = Date.now();
 					const expanded = effectiveExpanded(currentGroup.clicked, globalExpanded);
+					const hovered = Boolean(currentGroup.hovered && !expanded);
 					const collapsedRows = currentGroup.rows.filter((item) => item.previewCollapsed).length;
 					const current = expanded ? undefined : resolveRollingRow(currentGroup, now);
 					const anyRunning = currentGroup.rows.some((item) => !isFinished(item.latest));
@@ -431,6 +455,7 @@ export function registerToolActivity(
 						cachedGroup.version === currentGroup.version &&
 						cachedGroup.width === width &&
 						cachedGroup.expanded === expanded &&
+						cachedGroup.hovered === hovered &&
 						cachedGroup.collapsedRows === collapsedRows &&
 						cachedGroup.current === current &&
 						cachedGroup.bulletOn === bulletOn &&
@@ -441,11 +466,23 @@ export function registerToolActivity(
 					}
 					// Even a lone shell command renders as a group ("Ran 1 shell command"), like Claude Code.
 					const lines = padRows(
-						(inner) => renderActivityGroup(currentGroup.rows, current, bulletOn, cwd, expanded, keyHints, theme, inner),
+						(inner) =>
+							renderActivityGroup(currentGroup.rows, current, bulletOn, cwd, expanded, hovered, keyHints, theme, inner),
 						width,
 						outputPad,
 					);
-					cachedGroup = { version: currentGroup.version, width, expanded, collapsedRows, current, bulletOn, elapsedBucket, outputPad, lines };
+					cachedGroup = {
+						version: currentGroup.version,
+						width,
+						expanded,
+						hovered,
+						collapsedRows,
+						current,
+						bulletOn,
+						elapsedBucket,
+						outputPad,
+						lines,
+					};
 					return lines;
 				},
 			} satisfies Component;
@@ -458,6 +495,7 @@ export function registerToolActivity(
 				latest: ToolActivityEntry;
 				width: number;
 				expanded: boolean;
+				hovered: boolean;
 				previewCollapsed: boolean;
 				elapsedBucket: number | undefined;
 				bulletOn: boolean | undefined;
@@ -470,10 +508,11 @@ export function registerToolActivity(
 				cached = undefined;
 			},
 			handleMouse(event: TuiMouseEvent) {
-				return toggleOnClick(event, currentRow, globalExpanded);
+				return handleCollapsibleMouse(event, currentRow, globalExpanded, isFinished(currentRow.latest));
 			},
 			render(width) {
 				const expanded = effectiveExpanded(currentRow.clicked, globalExpanded);
+				const hovered = Boolean(currentRow.hovered && !expanded);
 				const latest = currentRow.latest;
 				const isTimedKind = latest.toolCall.kind !== "read" && latest.toolCall.kind !== "edit";
 				const isRunningTimed =
@@ -490,6 +529,7 @@ export function registerToolActivity(
 					cached.latest === latest &&
 					cached.width === width &&
 					cached.expanded === expanded &&
+					cached.hovered === hovered &&
 					cached.previewCollapsed === currentRow.previewCollapsed &&
 					cached.elapsedBucket === elapsedBucket &&
 					cached.bulletOn === bulletOn &&
@@ -498,11 +538,32 @@ export function registerToolActivity(
 					return cached.lines;
 				}
 				const lines = padRows(
-					(inner) => renderToolRow(latest, { bash, read, edit, write }, cwd, expanded, currentRow.previewCollapsed, keyHints, theme, inner),
+					(inner) =>
+						renderToolRow(
+							latest,
+							{ bash, read, edit, write },
+							cwd,
+							expanded,
+							hovered,
+							currentRow.previewCollapsed,
+							keyHints,
+							theme,
+							inner,
+						),
 					width,
 					outputPad,
 				);
-				cached = { latest, width, expanded, previewCollapsed: currentRow.previewCollapsed, elapsedBucket, bulletOn, outputPad, lines };
+				cached = {
+					latest,
+					width,
+					expanded,
+					hovered,
+					previewCollapsed: currentRow.previewCollapsed,
+					elapsedBucket,
+					bulletOn,
+					outputPad,
+					lines,
+				};
 				return lines;
 			},
 		} satisfies Component;
@@ -700,7 +761,7 @@ const ACTIVITY_LABELS = {
  * `Read 2 files, ran 1 shell command` in dim text with bold counts, a quiet status line in the assistant
  * text column. Kinds still running use the progressive verb, ending in `...`.
  */
-function formatActivityHeader(entries: ToolActivityEntry[], theme: Theme): string {
+function formatActivityHeader(entries: ToolActivityEntry[], theme: Theme, hovered = false): string {
 	const counts = new Map<"read" | "execute", { total: number; running: boolean }>();
 	for (const entry of entries) {
 		const kind = entry.toolCall.kind === "execute" ? "execute" : "read";
@@ -709,15 +770,16 @@ function formatActivityHeader(entries: ToolActivityEntry[], theme: Theme): strin
 		if (!isFinished(entry)) count.running = true;
 		counts.set(kind, count);
 	}
+	const color = hovered ? "muted" : "dim";
 	const parts = [...counts].map(([kind, { total, running }], index) => {
 		const labels = ACTIVITY_LABELS[kind];
 		const verb = running ? labels.running : labels.done;
 		const shownVerb = index === 0 ? verb : verb.toLowerCase();
 		const noun = total === 1 ? labels.one : labels.many;
-		return `${theme.fg("dim", `${shownVerb} `)}${theme.fg("dim", theme.bold(String(total)))}${theme.fg("dim", ` ${noun}`)}`;
+		return `${theme.fg(color, `${shownVerb} `)}${theme.fg(color, theme.bold(String(total)))}${theme.fg(color, ` ${noun}`)}`;
 	});
-	const suffix = entries.some((entry) => !isFinished(entry)) ? theme.fg("dim", "...") : "";
-	return `${parts.join(theme.fg("dim", ", "))}${suffix}`;
+	const suffix = entries.some((entry) => !isFinished(entry)) ? theme.fg(color, "...") : "";
+	return `${parts.join(theme.fg(color, ", "))}${suffix}`;
 }
 
 const SHELL_COMMAND_MAX_WIDTH = 100;
@@ -733,12 +795,19 @@ const FILE_CHANGE_PREVIEW_LINES = 10;
  * One `├─`/`└─ $ command` line plus a short output tail when it is the group's current call or, when expanded,
  * the full native shell result; then each file the command changed with its diff.
  */
+function formatExpandKeyHint(keyHints: KeybindingHints, theme: Theme, hovered: boolean): string {
+	if (!hovered) return keyHints.keyHint("app.tools.expand", "to expand");
+	const key = keyHints.keyText("app.tools.expand");
+	return key ? `${theme.fg("muted", key)}${theme.fg("text", " to expand")}` : theme.fg("text", "to expand");
+}
+
 function renderShellEntry(
 	row: ToolRow,
 	isCurrent: boolean,
 	isLast: boolean,
 	cwd: string,
 	expanded: boolean,
+	hovered: boolean,
 	keyHints: KeybindingHints,
 	theme: Theme,
 	width: number,
@@ -762,8 +831,8 @@ function renderShellEntry(
 	} else if (isPartial && entry.observedAt !== undefined) {
 		entryLine += ` ${theme.fg("dim", `(${formatDuration(Date.now() - entry.observedAt)})`)}`;
 	}
-	const branch = `  ${theme.fg("dim", isLast ? "└─" : "├─")}`;
-	const trunk = isLast ? "" : `  ${theme.fg("dim", "│")}`;
+	const branch = `  ${theme.fg(hovered ? "muted" : "dim", isLast ? "└─" : "├─")}`;
+	const trunk = isLast ? "" : `  ${theme.fg(hovered ? "muted" : "dim", "│")}`;
 	const lines = gutter(new Text(entryLine, 0, 0), 5, branch, width, trunk);
 	if (output && expanded) {
 		// The duration is already on the branch line; the full output follows it as plain text.
@@ -781,8 +850,9 @@ function renderShellEntry(
 		const shown = expanded ? change.lines : change.lines.slice(0, FILE_CHANGE_PREVIEW_LINES);
 		const hidden = change.lines.length - shown.length;
 		const header = `${theme.fg("muted", formatReadDisplayPath(change.path, cwd))}${theme.fg("dim", " · ")}${formatDiffSummary([change], theme)}`;
+		const hintColor = hovered ? "text" : "muted";
 		const hint = hidden > 0
-			? `\n${theme.fg("muted", `... (${hidden} more lines,`)} ${keyHints.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`
+			? `\n${theme.fg(hintColor, `... (${hidden} more lines,`)} ${formatExpandKeyHint(keyHints, theme, hovered)}${theme.fg(hintColor, ")")}`
 			: "";
 		const body = `${header}\n${renderDiff(shown.join("\n"), { filePath: change.path })}${hint}`;
 		lines.push(...gutter(new Text(body, 0, 0), 5, trunk, width, trunk));
@@ -830,6 +900,7 @@ function renderActivityGroup(
 	bulletOn: boolean | undefined,
 	cwd: string,
 	expanded: boolean,
+	hovered: boolean,
 	keyHints: KeybindingHints,
 	theme: Theme,
 	width: number,
@@ -837,12 +908,12 @@ function renderActivityGroup(
 	if (rows.length === 0) return [];
 	const entries = rows.map((row) => row.latest);
 	const hint = !expanded && entries.some(isFinished)
-		? theme.fg("dim", ` (${keyHints.keyText("app.tools.expand")} to expand)`)
+		? theme.fg(hovered ? "text" : "dim", ` (${keyHints.keyText("app.tools.expand")} to expand)`)
 		: "";
 	// While a call is running (or rolling through queued calls), blink between `dim` ⏺ and blank in the
 	// assistant bullet column, matching standalone tool rows; once settled, leave the gutter blank.
 	const bullet = bulletOn ? theme.fg("dim", "⏺") : "";
-	const lines = gutter(new Text(`${formatActivityHeader(entries, theme)}${hint}`, 0, 0), 2, bullet, width);
+	const lines = gutter(new Text(`${formatActivityHeader(entries, theme, hovered)}${hint}`, 0, 0), 2, bullet, width);
 	// Collapsed, a group lists only the rolling `current` call (held for at least ROLLING_DWELL_MS per call),
 	// replaced in place by the next one, so a burst of calls stays readable without scrolling the chat. It stays
 	// until previews collapse at agent_end. Failed calls and commands that changed files stay listed.
@@ -856,7 +927,7 @@ function renderActivityGroup(
 		const entry = row.latest;
 		const isLast = index === visibleRows.length - 1;
 		if (entry.toolCall.kind === "execute") {
-			lines.push(...renderShellEntry(row, row === current, isLast, cwd, expanded, keyHints, theme, width));
+			lines.push(...renderShellEntry(row, row === current, isLast, cwd, expanded, hovered, keyHints, theme, width));
 			continue;
 		}
 		const previewCollapsed = row.previewCollapsed;
@@ -878,8 +949,8 @@ function renderActivityGroup(
 			const summary = firstErrorLine ? truncateToWidth(firstErrorLine, 80, "…") : "error";
 			entryLine += ` ${theme.fg("error", summary)}`;
 		}
-		const branch = `  ${theme.fg("dim", isLast ? "└─" : "├─")}`;
-		const trunk = isLast ? "" : `  ${theme.fg("dim", "│")}`;
+		const branch = `  ${theme.fg(hovered ? "muted" : "dim", isLast ? "└─" : "├─")}`;
+		const trunk = isLast ? "" : `  ${theme.fg(hovered ? "muted" : "dim", "│")}`;
 		lines.push(...gutter(new Text(entryLine, 0, 0), 5, branch, width, trunk));
 
 		if (!previewCollapsed || expanded) {
@@ -910,6 +981,7 @@ function renderToolRow(
 	renderers: { bash: ToolRenderers; read: ToolRenderers; edit: ToolRenderers; write: ToolRenderers },
 	cwd: string,
 	expanded: boolean,
+	hovered: boolean,
 	previewCollapsed: boolean,
 	keyHints: KeybindingHints,
 	theme: Theme,
@@ -944,24 +1016,30 @@ function renderToolRow(
 	}
 	const durationMs = !isPartial ? activity.durationMs : undefined;
 	const context = {
-		args, toolCallId: call.toolCallId, cwd, expanded, isPartial, isError,
+		args, toolCallId: call.toolCallId, cwd, expanded, hovered, isPartial, isError,
 		executionStarted: false, argsComplete: true, showImages: false, durationMs,
 		outputPad: 0, state: {}, lastComponent: undefined, invalidate() {},
-		keyText: keyHints.keyText, keyHint: keyHints.keyHint,
+		keyText: keyHints.keyText,
+		keyHint: (action: Parameters<KeybindingHints["keyHint"]>[0], description: string) => {
+			if (!hovered) return keyHints.keyHint(action, description);
+			const key = keyHints.keyText(action);
+			return key ? `${theme.fg("muted", key)}${theme.fg("text", ` ${description}`)}` : theme.fg("text", description);
+		},
 	};
 	const webSearch = !renderer ? extractWebSearchArgs(call, input) : undefined;
 	const header = renderer?.renderCall?.(args, theme, context) ??
 		(webSearch
-			? createWebSearchHeaderComponent(webSearch, theme, expanded)
-			: new Text(formatGenericToolCall(displayText(call.title ?? call.toolCallId), call.rawInput, theme, expanded), 0, 0));
+			? createWebSearchHeaderComponent(webSearch, theme, expanded, hovered)
+			: new Text(formatGenericToolCall(displayText(call.title ?? call.toolCallId), call.rawInput, theme, expanded, hovered), 0, 0));
 	const bullet = isPartial
 		? (runningBulletOn() ? theme.fg("dim", "⏺") : " ")
 		: theme.fg(isError ? "error" : "success", "⏺");
 	const lines = gutter(header, 2, bullet, width);
 	const showTiming = !renderer;
+	const branchColor = hovered ? "muted" : "dim";
 	if (previewCollapsed && !expanded) {
 		if (showTiming && durationMs !== undefined && lines.length > 0) {
-			const suffix = ` ${theme.fg("muted", `(${formatDuration(durationMs)})`)}`;
+			const suffix = ` ${theme.fg(hovered ? "text" : "muted", `(${formatDuration(durationMs)})`)}`;
 			const lastIdx = lines.length - 1;
 			const lastLine = lines[lastIdx]!.trimEnd();
 			if (visibleWidth(lastLine) + visibleWidth(suffix) <= width) {
@@ -978,11 +1056,11 @@ function renderToolRow(
 		const component = isPartial
 			? undefined
 			: renderers.write.renderResult?.({ content: [{ type: "text", text: output }], details: undefined }, { expanded, isPartial }, theme, context);
-		if (component) lines.push(...gutter(component, 5, `  ${theme.fg("dim", "⎿")}`, width));
+		if (component) lines.push(...gutter(component, 5, `  ${theme.fg(branchColor, "⎿")}`, width));
 	} else if (output) {
 		let component: Component | undefined;
 		if (!renderer) {
-			component = renderGenericResult(output, expanded, isError, durationMs, keyHints, theme);
+			component = renderGenericResult(output, expanded, hovered, isError, durationMs, keyHints, theme);
 		} else {
 			const resultRenderer = call.kind === "read" ? renderers.read : renderers.bash;
 			component = resultRenderer.renderResult?.(
@@ -990,17 +1068,17 @@ function renderToolRow(
 				{ expanded, isPartial }, theme, context,
 			);
 		}
-		if (component) lines.push(...gutter(component, 5, `  ${theme.fg("dim", "⎿")}`, width));
+		if (component) lines.push(...gutter(component, 5, `  ${theme.fg(branchColor, "⎿")}`, width));
 		if (showTiming && isPartial && activity.observedAt !== undefined) {
 			const elapsed = new Text(theme.fg("muted", `Elapsed ${formatDuration(Date.now() - activity.observedAt)}`), 0, 0);
 			lines.push(...gutter(elapsed, 5, "     ", width));
 		}
 	} else if (showTiming && isPartial && activity.observedAt !== undefined) {
 		const elapsed = new Text(theme.fg("muted", `Elapsed ${formatDuration(Date.now() - activity.observedAt)}`), 0, 0);
-		lines.push(...gutter(elapsed, 5, `  ${theme.fg("dim", "⎿")}`, width));
+		lines.push(...gutter(elapsed, 5, `  ${theme.fg(branchColor, "⎿")}`, width));
 	} else if (!renderer && durationMs !== undefined) {
-		const summary = new Text(theme.fg("muted", `Took ${formatDuration(durationMs)}`), 0, 0);
-		lines.push(...gutter(summary, 5, `  ${theme.fg("dim", "⎿")}`, width));
+		const summary = new Text(theme.fg(hovered ? "text" : "muted", `Took ${formatDuration(durationMs)}`), 0, 0);
+		lines.push(...gutter(summary, 5, `  ${theme.fg(branchColor, "⎿")}`, width));
 	}
 	for (const item of call.content ?? []) {
 		if (item.type !== "content" || item.content.type !== "image") continue;
@@ -1009,18 +1087,18 @@ function renderToolRow(
 			image = new Image(item.content.data, item.content.mimeType, { fallbackColor: (text) => theme.fg("muted", text) }, { maxWidthCells: 60 });
 			images.set(item.content, image);
 		}
-		lines.push(...gutter(image, 5, `  ${theme.fg("dim", "⎿")}`, width));
+		lines.push(...gutter(image, 5, `  ${theme.fg(branchColor, "⎿")}`, width));
 	}
 	// Like Claude Code, a finished edit leads its diff with `Added 3 lines, removed 1 line`.
 	const summary = diffs.length > 0 && !isError ? formatDiffSummary(diffs, theme) : undefined;
-	if (summary) lines.push(...gutter(new Text(summary, 0, 0), 5, `  ${theme.fg("dim", "⎿")}`, width));
+	if (summary) lines.push(...gutter(new Text(summary, 0, 0), 5, `  ${theme.fg(branchColor, "⎿")}`, width));
 	for (const item of diffs) {
 		const diffBody = renderDiff(item.lines.join("\n"), { filePath: item.path });
 		const showPathHeader = diffs.length > 1 || item.path !== filePath;
 		const text = showPathHeader
 			? `${theme.fg("accent", displayText(item.path))}\n${diffBody}`
 			: diffBody;
-		lines.push(...gutter(new Text(text, 0, 0), 5, summary ? "     " : `  ${theme.fg("dim", "⎿")}`, width));
+		lines.push(...gutter(new Text(text, 0, 0), 5, summary ? "     " : `  ${theme.fg(branchColor, "⎿")}`, width));
 	}
 	return lines;
 }
@@ -1079,10 +1157,10 @@ function extractWebSearchArgs(call: AcpToolActivity["toolCall"], input: Record<s
 	};
 }
 
-function createWebSearchHeaderComponent(search: WebSearchArgs, theme: Theme, expanded: boolean): Component {
+function createWebSearchHeaderComponent(search: WebSearchArgs, theme: Theme, expanded: boolean, hovered = false): Component {
 	const queryText = search.query || "...";
 	const header = theme.fg("toolTitle", theme.bold(`WebSearch(${queryText})`));
-	const domainSuffix = search.domain ? theme.fg("muted", ` in ${search.domain}`) : "";
+	const domainSuffix = search.domain ? theme.fg(hovered && !expanded ? "text" : "muted", ` in ${search.domain}`) : "";
 	const combined = `${header}${domainSuffix}`;
 	return {
 		invalidate() {},
@@ -1129,7 +1207,7 @@ function createWebSearchHeaderComponent(search: WebSearchArgs, theme: Theme, exp
 	};
 }
 
-function formatGenericToolCall(title: string, rawInput: unknown, theme: Theme, expanded: boolean): string {
+function formatGenericToolCall(title: string, rawInput: unknown, theme: Theme, expanded: boolean, hovered = false): string {
 	const header = theme.fg("toolTitle", theme.bold(title));
 	if (rawInput == null) return header;
 	const entries: Array<[string, unknown]> =
@@ -1158,12 +1236,13 @@ function formatGenericToolCall(title: string, rawInput: unknown, theme: Theme, e
 	const preview = pairs.length > GENERIC_ARGS_PREVIEW_CHARS
 		? `${pairs.slice(0, GENERIC_ARGS_PREVIEW_CHARS - 3)}...`
 		: pairs;
-	return `${header} ${theme.fg("muted", preview)}`;
+	return `${header} ${theme.fg(hovered ? "text" : "muted", preview)}`;
 }
 
 function renderGenericResult(
 	output: string,
 	expanded: boolean,
+	hovered: boolean,
 	isError: boolean,
 	durationMs: number | undefined,
 	keyHints: KeybindingHints,
@@ -1176,12 +1255,13 @@ function renderGenericResult(
 	const renderedLines = shown.map((line) => theme.fg(color, line.replace(/\t/g, "   ")));
 	if (remaining > 0) {
 		const noun = remaining === 1 ? "line" : "lines";
+		const hintColor = hovered ? "text" : "muted";
 		renderedLines.push(
-			`${theme.fg("muted", `... (${remaining} more ${noun},`)} ${keyHints.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`,
+			`${theme.fg(hintColor, `... (${remaining} more ${noun},`)} ${formatExpandKeyHint(keyHints, theme, hovered)}${theme.fg(hintColor, ")")}`,
 		);
 	}
 	if (durationMs !== undefined) {
-		renderedLines.push(theme.fg("muted", `Took ${formatDuration(durationMs)}`));
+		renderedLines.push(theme.fg(hovered ? "text" : "muted", `Took ${formatDuration(durationMs)}`));
 	}
 	return new Text(renderedLines.join("\n"), 0, 0);
 }

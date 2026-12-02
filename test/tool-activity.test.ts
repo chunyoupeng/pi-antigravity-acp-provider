@@ -1224,4 +1224,64 @@ describe("tool activity entries", () => {
 		h.receive({ ...activity, piSessionId: "next-session" });
 		expect(h.appendEntry).toHaveBeenCalledTimes(3);
 	});
+
+	it("brightens collapsed activity groups on hover and restores dim styling on leave", () => {
+		const h = harness();
+		const ansi: Record<string, string> = {
+			dim: "\x1b[38;5;240m",
+			muted: "\x1b[38;5;246m",
+			text: "\x1b[38;5;255m",
+		};
+		const colorTheme = {
+			fg: (color: string, text: string) => `${ansi[color] ?? ""}${text}\x1b[39m`,
+			bold: (text: string) => text,
+		} as unknown as typeof theme;
+
+		h.receive({
+			...activity,
+			update: { sessionUpdate: "tool_call", toolCallId: "sh1", title: "git status", kind: "execute", status: "completed" },
+			toolCall: { toolCallId: "sh1", title: "git status", kind: "execute", status: "completed", rawInput: { CommandLine: "git status" } },
+		});
+		h.emit("agent_end", {}, {});
+
+		const component = h.render(
+			h.entry(0),
+			{ expanded: false, keyText: () => "ctrl+o", keyHint: (_k: string, d: string) => d },
+			colorTheme,
+		)!;
+
+		const idle = component.render(80).join("\n");
+		expect(idle).toContain(`${ansi.dim}Ran \x1b[39m`);
+		expect(idle).toContain(`${ansi.dim} (ctrl+o to expand)\x1b[39m`);
+
+		const moveEvent = {
+			type: "move" as const,
+			button: "none" as const,
+			x: 5,
+			y: 0,
+			screenX: 5,
+			screenY: 0,
+			width: 80,
+			height: 1,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		};
+		expect(component.handleMouse?.(moveEvent)).toEqual({ handled: true, render: true });
+		const hovered = component.render(80).join("\n");
+		expect(hovered).toContain(`${ansi.muted}Ran \x1b[39m`);
+		expect(hovered).toContain(`${ansi.text} (ctrl+o to expand)\x1b[39m`);
+
+		// Moving inside the same hovered group does not request extra renders.
+		expect(component.handleMouse?.({ ...moveEvent, x: 10 })).toEqual({ handled: true, render: false });
+
+		// Leaving restores dim styling.
+		expect(component.handleMouse?.({ ...moveEvent, type: "leave" as unknown as "move" })).toEqual({
+			handled: true,
+			render: true,
+		});
+		const afterLeave = component.render(80).join("\n");
+		expect(afterLeave).toContain(`${ansi.dim}Ran \x1b[39m`);
+		expect(afterLeave).toContain(`${ansi.dim} (ctrl+o to expand)\x1b[39m`);
+	});
 });
