@@ -73,6 +73,7 @@ interface ReadGroup {
 	rows: ToolRow[];
 	version: number;
 	sealed: boolean;
+	previewCollapsed: boolean;
 	clicked?: ClickExpansion;
 	hovered?: boolean;
 	/** Monotonic cursor of the row shown in the collapsed rolling slot, so bursts step visibly. */
@@ -191,11 +192,27 @@ export function registerToolActivity(
 		collapseFinished = shouldCollapse();
 		outputPad = currentOutputPad();
 	};
-	const sealReadGroup = () => {
-		if (activeReadGroup) {
-			activeReadGroup.sealed = true;
-			activeReadGroup = undefined;
+	const foldReadGroup = (group: ReadGroup, now = Date.now()) => {
+		group.previewCollapsed = true;
+		group.shownIndex = Math.max(0, group.rows.length - 1);
+		group.shownSince = now;
+		for (const row of group.rows) {
+			if (isFinished(row.latest) && isCollapsibleKind(row.latest.toolCall.kind)) {
+				row.previewCollapsed = true;
+			}
 		}
+		group.version += 1;
+	};
+	const sealReadGroup = () => {
+		if (!activeReadGroup) return;
+		const group = activeReadGroup;
+		group.sealed = true;
+		if (collapseFinished) {
+			foldReadGroup(group);
+		} else {
+			group.version += 1;
+		}
+		activeReadGroup = undefined;
 	};
 	/**
 	 * Work tree state before the next native command. agy runs commands itself, so there is no hook before one
@@ -224,7 +241,14 @@ export function registerToolActivity(
 	const attachToReadGroup = (rowId: string, row: ToolRow, owner?: string) => {
 		let group = activeReadGroup;
 		if (!group || group.sealed) {
-			group = { ...(owner !== undefined ? { owner } : {}), rows: [], version: 0, sealed: false, shownIndex: 0 };
+			group = {
+				...(owner !== undefined ? { owner } : {}),
+				rows: [],
+				version: 0,
+				sealed: false,
+				previewCollapsed: false,
+				shownIndex: 0,
+			};
 			activeReadGroup = group;
 		}
 		group.rows.push(row);
@@ -338,12 +362,12 @@ export function registerToolActivity(
 			}
 			activeCalls.set(callKey(data), data.rowId);
 		}
+		sealReadGroup();
 		const restoredAt = Date.now();
 		for (const group of new Set(readGroups.values())) {
 			group.shownIndex = Math.max(0, group.rows.length - 1);
 			group.shownSince = restoredAt;
 		}
-		sealReadGroup();
 	};
 	pi.on("session_start", restore);
 	pi.on("session_tree", restore);
@@ -372,17 +396,24 @@ export function registerToolActivity(
 		refreshBaseline();
 	});
 	pi.on("agent_end", () => {
-		sealReadGroup();
 		refreshCollapse();
+		sealReadGroup();
 		const endedAt = Date.now();
+		const settledGroups = new Set<ReadGroup>();
 		for (const row of turnRows) {
 			if (collapseFinished && isCollapsibleKind(row.latest.toolCall.kind)) {
 				row.previewCollapsed = true;
 			}
 			const group = readGroups.get(row.latest.rowId);
-			if (group) {
-				group.shownIndex = Math.max(0, group.rows.length - 1);
-				group.shownSince = endedAt;
+			if (group && !settledGroups.has(group)) {
+				settledGroups.add(group);
+				if (collapseFinished) {
+					foldReadGroup(group, endedAt);
+				} else {
+					group.shownIndex = Math.max(0, group.rows.length - 1);
+					group.shownSince = endedAt;
+					group.version += 1;
+				}
 			}
 		}
 		turnRows.clear();
@@ -402,7 +433,14 @@ export function registerToolActivity(
 			row = { latest: data, owner: entry.id, previewCollapsed: false };
 			rows.set(rowId, row);
 			if (isGroupableKind(data.toolCall.kind)) {
-				const standaloneGroup: ReadGroup = { owner: entry.id, rows: [row], version: 1, sealed: true, shownIndex: 0 };
+				const standaloneGroup: ReadGroup = {
+					owner: entry.id,
+					rows: [row],
+					version: 1,
+					sealed: true,
+					previewCollapsed: false,
+					shownIndex: 0,
+				};
 				readGroups.set(rowId, standaloneGroup);
 			}
 		}
@@ -417,6 +455,7 @@ export function registerToolActivity(
 					width: number;
 					expanded: boolean;
 					hovered: boolean;
+					previewCollapsed: boolean;
 					collapsedRows: number;
 					current: ToolRow | undefined;
 					bulletOn: boolean | undefined;
@@ -444,8 +483,8 @@ export function registerToolActivity(
 					const collapsedRows = currentGroup.rows.filter((item) => item.previewCollapsed).length;
 					const current = expanded ? undefined : resolveRollingRow(currentGroup, now);
 					const anyRunning = currentGroup.rows.some((item) => !isFinished(item.latest));
-					const rollingPending = !expanded && current !== undefined && currentGroup.shownIndex < currentGroup.rows.length - 1;
-					const bulletOn = anyRunning || rollingPending || !currentGroup.sealed ? runningBulletOn(now) : undefined;
+					const rollingPending = !expanded && !currentGroup.previewCollapsed && currentGroup.shownIndex < currentGroup.rows.length - 1;
+					const bulletOn = anyRunning || rollingPending || (!currentGroup.sealed && !currentGroup.previewCollapsed) ? runningBulletOn(now) : undefined;
 					const running = currentGroup.rows.some(
 						(item) => item.latest.toolCall.kind === "execute" && !isFinished(item.latest),
 					);
@@ -456,6 +495,7 @@ export function registerToolActivity(
 						cachedGroup.width === width &&
 						cachedGroup.expanded === expanded &&
 						cachedGroup.hovered === hovered &&
+						cachedGroup.previewCollapsed === currentGroup.previewCollapsed &&
 						cachedGroup.collapsedRows === collapsedRows &&
 						cachedGroup.current === current &&
 						cachedGroup.bulletOn === bulletOn &&
@@ -476,6 +516,7 @@ export function registerToolActivity(
 						width,
 						expanded,
 						hovered,
+						previewCollapsed: currentGroup.previewCollapsed,
 						collapsedRows,
 						current,
 						bulletOn,
@@ -600,8 +641,8 @@ export function registerToolActivity(
 		if (!row) textSinceLastRow = false;
 		if (row) {
 			row.latest = data;
-			row.previewCollapsed = false;
 			const group = readGroups.get(rowId);
+			row.previewCollapsed = Boolean(group?.previewCollapsed && finished && isCollapsibleKind(data.toolCall.kind));
 			if (group) group.version += 1;
 		} else {
 			row = { latest: data, previewCollapsed: false };
@@ -861,20 +902,19 @@ function renderShellEntry(
 }
 
 /** Minimum time each call stays in a collapsed group's rolling slot before the next call replaces it. */
-const ROLLING_DWELL_MS = 500;
+const ROLLING_DWELL_MS = 1000;
 
 /**
  * Picks the single row shown in a collapsed activity group's rolling slot, holding each call for at least
  * `ROLLING_DWELL_MS` so fast reads and shell commands remain readable as they step past. Once caught up to
- * the newest row, falls back to any still-running earlier parallel call; collapses to `undefined` after
- * `agent_end` sets `previewCollapsed`.
+ * the newest row, falls back to any still-running earlier parallel call; collapses to `undefined` once
+ * previews collapse (when the group is sealed or at `agent_end`).
  */
 function resolveRollingRow(group: ReadGroup, now: number): ToolRow | undefined {
 	const { rows } = group;
 	if (rows.length === 0) return undefined;
-	const lastRow = rows[rows.length - 1]!;
 	const unfinished = [...rows].reverse().find((row) => !isFinished(row.latest));
-	if (!unfinished && lastRow.previewCollapsed) return undefined;
+	if (!unfinished && group.previewCollapsed) return undefined;
 
 	if (group.shownIndex >= rows.length) group.shownIndex = rows.length - 1;
 	if (group.shownSince === undefined) {
@@ -916,7 +956,8 @@ function renderActivityGroup(
 	const lines = gutter(new Text(`${formatActivityHeader(entries, theme, hovered)}${hint}`, 0, 0), 2, bullet, width);
 	// Collapsed, a group lists only the rolling `current` call (held for at least ROLLING_DWELL_MS per call),
 	// replaced in place by the next one, so a burst of calls stays readable without scrolling the chat. It stays
-	// until previews collapse at agent_end. Failed calls and commands that changed files stay listed.
+	// until previews collapse when the group is sealed or at agent_end. Failed calls and commands that changed
+	// files stay listed.
 
 	const visibleRows = rows.filter((row) => {
 		const entry = row.latest;

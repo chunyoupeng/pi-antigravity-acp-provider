@@ -378,15 +378,30 @@ describe("tool activity entries", () => {
 		expect(readExpanded).not.toMatch(/Read \d+ lines?/u);
 	});
 
-	it("keeps each group's latest call and output tail visible during the turn and folds them on agent_end, keeping edit diffs", () => {
+	it("folds earlier activity groups as soon as they are sealed mid-turn and folds the last group on agent_end, keeping edit diffs", () => {
 		const h = harness({ collapseToolOutput: () => true });
 		h.receive(completed());
+		const execRow = h.render(h.entry(0), { expanded: false }, theme)!;
+		// While open (unsealed), the latest call and its shell output tail stay visible.
+		expect(stripTerminalSequences(execRow.render(80).join("\n"))).toContain("└─ $ ls -la");
+		expect(stripTerminalSequences(execRow.render(80).join("\n"))).toContain("sixth");
+
+		// Narration seals the earlier shell group and immediately folds it into its header.
 		narrate(h);
+		const foldedExec = stripTerminalSequences(execRow.render(80).join("\n"));
+		expect(foldedExec).toContain("Ran 1 shell command");
+		expect(foldedExec).not.toContain("ls -la");
+		expect(foldedExec).not.toContain("sixth");
+
 		h.receive({
 			...activity,
 			update: { sessionUpdate: "tool_call", toolCallId: "read-1", title: "Read file", kind: "read", status: "completed" },
 			toolCall: { toolCallId: "read-1", title: "Read file", kind: "read", status: "completed", rawInput: { Path: "src/a.ts", StartLine: 1, EndLine: 5 } },
 		});
+		const readRow = h.render(h.entry(1), { expanded: false }, theme)!;
+		expect(stripTerminalSequences(readRow.render(80).join("\n"))).toContain("└─ src/a.ts:1-5");
+
+		// A non-groupable edit seals the read group and immediately folds it into its header, while edit diffs stay.
 		h.receive({
 			...activity,
 			update: { sessionUpdate: "tool_call", toolCallId: "edit-1", title: "Edit file", kind: "edit", status: "completed" },
@@ -398,31 +413,45 @@ describe("tool activity entries", () => {
 				content: [{ type: "diff", path: "src/a.ts", oldText: "old", newText: "new" }],
 			},
 		});
-
-		const execRow = h.render(h.entry(0), { expanded: false }, theme)!;
-		const readRow = h.render(h.entry(1), { expanded: false }, theme)!;
 		const editRow = h.render(h.entry(2), { expanded: false }, theme)!;
-
-		// During the turn, each group's latest call and the shell output tail are visible.
-		expect(stripTerminalSequences(execRow.render(80).join("\n"))).toContain("sixth");
-		expect(stripTerminalSequences(readRow.render(80).join("\n"))).toContain("└─ src/a.ts:1-5");
-
-		// After agent_end, execute folds to its header, the read group to its summary; edit diffs stay.
-		h.emit("agent_end", { type: "agent_end", messages: [] });
-		const collapsedExec = stripTerminalSequences(execRow.render(80).join("\n"));
-		expect(collapsedExec).toContain("Ran 1 shell command");
-		expect(collapsedExec).not.toContain("ls -la");
-		expect(collapsedExec).not.toContain("sixth");
-		const readText = stripTerminalSequences(readRow.render(80).join("\n"));
-		expect(readText).toContain("Read 1 file");
-		expect(readText).not.toContain("└─ src/a.ts:1-5");
+		const foldedRead = stripTerminalSequences(readRow.render(80).join("\n"));
+		expect(foldedRead).toContain("Read 1 file");
+		expect(foldedRead).not.toContain("└─ src/a.ts:1-5");
 		expect(stripTerminalSequences(editRow.render(80).join("\n"))).toContain("+1 new");
+
+		// A new active group after the edit stays open until agent_end folds it.
+		h.receive({
+			...activity,
+			update: { sessionUpdate: "tool_call", toolCallId: "read-2", title: "Read file", kind: "read", status: "completed" },
+			toolCall: { toolCallId: "read-2", title: "Read file", kind: "read", status: "completed", rawInput: { Path: "src/b.ts" } },
+		});
+		const trailingReadRow = h.render(h.entry(3), { expanded: false }, theme)!;
+		expect(stripTerminalSequences(trailingReadRow.render(80).join("\n"))).toContain("└─ src/b.ts");
+
+		h.emit("agent_end", { type: "agent_end", messages: [] });
+		const collapsedTrailing = stripTerminalSequences(trailingReadRow.render(80).join("\n"));
+		expect(collapsedTrailing).toContain("Read 1 file");
+		expect(collapsedTrailing).not.toContain("└─ src/b.ts");
+		expect(stripTerminalSequences(editRow.render(80).join("\n"))).toContain("+1 new");
+
+		// Expanding (Ctrl+O) still reveals the folded groups' paths and shell output.
 		const expandedRead = stripTerminalSequences(h.render(h.entry(1), { expanded: true }, theme)!.render(80).join("\n"));
 		expect(expandedRead).toContain("└─ src/a.ts:1-5");
-
-		// Expanding (Ctrl+O) still reveals the collapsed execute output.
 		const expandedExec = stripTerminalSequences(h.render(h.entry(0), { expanded: true }, theme)!.render(80).join("\n"));
 		expect(expandedExec).toContain("sixth");
+	});
+
+	it("keeps a still-running call visible if its group is sealed early, then folds as soon as it completes", () => {
+		const h = harness({ collapseToolOutput: () => true });
+		h.receive(activity);
+		const row = h.render(h.entry(0), { expanded: false }, theme)!;
+		narrate(h);
+		expect(stripTerminalSequences(row.render(80).join("\n"))).toContain("└─ $ ls -la");
+		h.receive(completed());
+		const collapsed = stripTerminalSequences(row.render(80).join("\n"));
+		expect(collapsed).toContain("Ran 1 shell command");
+		expect(collapsed).not.toContain("└─ $ ls -la");
+		expect(collapsed).not.toContain("sixth");
 	});
 
 	it("respects collapseToolOutput=false setting on agent_end for standalone rows", () => {
@@ -513,11 +542,11 @@ describe("tool activity entries", () => {
 		expect(h.render(h.entry(1), { expanded: false }, theme)).toBeUndefined();
 		const initial = stripTerminalSequences(groupComp.render(80).join("\n"));
 		expect(initial).toContain("Reading 2 files...");
-		// Each call holds the rolling slot for at least 500ms so fast bursts stay visible.
+		// Each call holds the rolling slot for at least 1000ms so fast bursts stay visible.
 		expect(initial).toContain("└─ src/a.ts:1-20");
 		expect(initial).not.toContain("└─ src/b.ts");
 
-		vi.advanceTimersByTime(499);
+		vi.advanceTimersByTime(999);
 		expect(stripTerminalSequences(groupComp.render(80).join("\n"))).toContain("└─ src/a.ts:1-20");
 
 		vi.advanceTimersByTime(1);
@@ -625,15 +654,15 @@ describe("tool activity entries", () => {
 		expect(h.render(h.entry(1), { expanded: false }, theme)).toBeUndefined();
 		expect(h.render(h.entry(2), { expanded: false }, theme)).toBeUndefined();
 
-		// Steps through git status -> src/a.ts -> npm test at 500ms minimum dwell per call.
+		// Steps through git status -> src/a.ts -> npm test at 1000ms minimum dwell per call.
 		expect(stripTerminalSequences(owner.render(100).join("\n"))).toContain("└─ $ git status");
-		vi.advanceTimersByTime(500);
+		vi.advanceTimersByTime(1000);
 		const steppedRead = stripTerminalSequences(owner.render(100).join("\n"));
 		expect(steppedRead).toContain("Running 2 shell commands, read 1 file...");
 		expect(steppedRead).toContain("└─ src/a.ts");
 		expect(steppedRead).not.toContain("└─ $ git status");
 
-		vi.advanceTimersByTime(500);
+		vi.advanceTimersByTime(1000);
 		const running = stripTerminalSequences(owner.render(100).join("\n"));
 		expect(running).toContain("Running 2 shell commands, read 1 file...");
 		expect(running).not.toContain("└─ $ git status");
@@ -647,8 +676,8 @@ describe("tool activity entries", () => {
 		const failed = stripTerminalSequences(owner.render(100).join("\n"));
 		expect(failed).toContain("Ran 2 shell commands, read 1 file");
 		expect(failed).not.toContain("...");
-		// Finished after 1000ms of fake time, so the duration shows on the command line.
-		expect(failed).toContain("└─ $ npm test … exit 2 (1.0s)");
+		// Finished after 2000ms of fake time, so the duration shows on the command line.
+		expect(failed).toContain("└─ $ npm test … exit 2 (2.0s)");
 
 		expect(failed).not.toContain("└─ $ git status");
 		// The failed command is the latest call, so its tail stays until agent_end.
@@ -712,7 +741,7 @@ describe("tool activity entries", () => {
 		expect(h.appendEntry).toHaveBeenCalledTimes(5);
 	});
 
-	it("returns to an earlier still-running parallel call after showing a faster newer call for 500ms", () => {
+	it("returns to an earlier still-running parallel call after showing a faster newer call for 1000ms", () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(0);
 		const h = harness({ collapseToolOutput: () => true });
@@ -729,14 +758,14 @@ describe("tool activity entries", () => {
 		const group = h.render(h.entry(0), { expanded: false }, theme)!;
 		expect(stripTerminalSequences(group.render(100).join("\n"))).toContain("└─ $ sleep 5");
 
-		vi.advanceTimersByTime(500);
+		vi.advanceTimersByTime(1000);
 		expect(stripTerminalSequences(group.render(100).join("\n"))).toContain("└─ src/fast.ts");
 
-		vi.advanceTimersByTime(500);
+		vi.advanceTimersByTime(1000);
 		expect(stripTerminalSequences(group.render(100).join("\n"))).toContain("└─ $ sleep 5");
 
 		// Stays on the still-running call instead of bouncing back to the already-shown completed read.
-		vi.advanceTimersByTime(500);
+		vi.advanceTimersByTime(1000);
 		expect(stripTerminalSequences(group.render(100).join("\n"))).toContain("└─ $ sleep 5");
 	});
 
@@ -757,7 +786,7 @@ describe("tool activity entries", () => {
 		const ansiTheme = { ...theme, fg: (_color: string, text: string) => `\u001b[2m${text}\u001b[22m` } as Theme;
 		const group = h.render(h.entry(0), { expanded: false }, ansiTheme)!;
 		group.render(100);
-		vi.advanceTimersByTime(500);
+		vi.advanceTimersByTime(1000);
 		const lines = group.render(100).map((line) => stripTerminalSequences(line).trim());
 		const first = lines.findIndex((line) => line.includes("skills"));
 		expect(first).toBeGreaterThan(0);
