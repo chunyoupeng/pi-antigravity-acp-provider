@@ -90,4 +90,32 @@ describe("PiMcpBridge", () => {
 			await bridge.close();
 		}
 	});
+
+	it("clarifies that switch_workspace does not change native run_command cwd", async () => {
+		const workspaceTools: Tool[] = [
+			{
+				name: "switch_workspace",
+				description:
+					"Switch the active working directory. Updates all file and shell tools, reloads project instructions.",
+				parameters: Type.Object({ path: Type.String() }),
+			},
+		];
+		const bridge = new PiMcpBridge({ tools: workspaceTools, onCall: vi.fn() });
+		const descriptor = await bridge.start();
+		if (!descriptor || !("url" in descriptor)) throw new Error("bridge did not start");
+		const headers = Object.fromEntries(descriptor.headers.map((header) => [header.name, header.value]));
+		const client = new Client({ name: "bridge-test", version: "1" }, { capabilities: {} });
+		const transport = new StreamableHTTPClientTransport(new URL(descriptor.url), { requestInit: { headers } });
+		try {
+			await client.connect(transport as Parameters<typeof client.connect>[0]);
+			const catalog = await client.listTools();
+			const sw = catalog.tools.find((tool) => tool.name === "pi_switch_workspace");
+			expect(sw?.description).toContain("Updates Pi's tools (not native run_command's cwd),");
+			expect(sw?.description).toContain("does NOT change native run_command's working directory");
+			expect(sw?.description).toContain("prefer absolute paths");
+		} finally {
+			await client.close();
+			await bridge.close();
+		}
+	});
 });

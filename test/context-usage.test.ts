@@ -243,6 +243,7 @@ describe("prompt context", () => {
 		for (const rule of ANTIGRAVITY_TOOL_EFFICIENCY_RULES) {
 			expect(text).toContain(rule);
 		}
+		expect(text).toContain("`run_command` always starts in the initial session directory even after `pi_switch_workspace` updates `<cwd>`");
 		expect(text).toContain("Prefer fast-path run_command allowlist commands");
 		expect(text).toContain("`grep`, `egrep`, `fgrep`");
 		expect(text).toContain("`git` (`log`, `diff`, `status`, `show`, `rev-parse`, `ls-files`, `rev-list`, `describe`)");

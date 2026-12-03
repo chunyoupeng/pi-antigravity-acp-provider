@@ -213,12 +213,24 @@ function projectTools(
 		output.push({
 			mcpName,
 			piName: tool.name,
-			description: tool.description,
+			description: adaptToolDescription(tool),
 			inputSchema,
 			originalSchema: tool.parameters,
 		});
 	}
 	return output;
+}
+
+const SWITCH_WORKSPACE_ACP_NOTE =
+	"Note: this updates Pi's session context (instructions, skills, memory, and pi_* tools) but does NOT change native run_command's working directory; still prefer absolute paths (or git -C / explicit cd) in run_command.";
+
+function adaptToolDescription(tool: Tool): string {
+	if (tool.name !== "switch_workspace") return tool.description;
+	const base = tool.description.replace(
+		/\bUpdates all file and shell tools,/u,
+		"Updates Pi's tools (not native run_command's cwd),",
+	);
+	return base ? `${base}\n\n${SWITCH_WORKSPACE_ACP_NOTE}` : SWITCH_WORKSPACE_ACP_NOTE;
 }
 
 async function readJson(request: IncomingMessage): Promise<unknown> {
