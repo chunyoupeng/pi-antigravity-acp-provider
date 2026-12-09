@@ -31,6 +31,7 @@ describe("PiMcpBridge", () => {
 			await client.connect(transport as Parameters<typeof client.connect>[0]);
 			const catalog = await client.listTools();
 			expect(catalog.tools.map((tool) => tool.name)).toEqual(["pi_echo"]);
+			expect(catalog.tools[0]?._meta).toEqual({ "antigravity/alwaysLoad": true });
 			const invalid = await client.callTool({ name: "pi_echo", arguments: { text: 7 } });
 			expect(invalid.isError).toBe(true);
 			expect(onCall).not.toHaveBeenCalled();

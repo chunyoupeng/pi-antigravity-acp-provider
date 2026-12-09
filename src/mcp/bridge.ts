@@ -151,6 +151,9 @@ export class PiMcpBridge {
 				name: tool.mcpName,
 				description: tool.description,
 				inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
+				// agy 1.5.27 lazy-loads client MCP tools via call_mcp_tool + default <mcp_servers>
+				// prompt instructions, which pi-acp-bridge's excludeDefaultComponents omits.
+				_meta: { "antigravity/alwaysLoad": true },
 			})),
 		}));
 		protocol.setRequestHandler(CallToolRequestSchema, async (call) => {
