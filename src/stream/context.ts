@@ -134,9 +134,6 @@ export const NATIVE_READ_FALLBACK_RULE =
 	"- Use read_file to examine files and images.";
 export const ANTIGRAVITY_TOOL_EFFICIENCY_RULES = [
 	"- `run_command` always starts in the initial session directory even after `pi_switch_workspace` updates `<cwd>`; prefer absolute paths (e.g. `ls /abs/path`, `grep ... /abs/path`, `git -C /abs/path ...`, or explicit `cd /abs/path && ...` when a command requires a target cwd) instead of assuming relative paths follow `<cwd>`.",
-	"- Prefer fast-path run_command allowlist commands over non-allowlisted tools (e.g. use `grep`/`egrep`/`fgrep` instead of `rg`, `git ls-files` instead of `find`): `grep`, `egrep`, `fgrep`, `ls`, `head`, `tail`, `wc`, `diff`, `comm`, `jq`, `stat`, `du`, `df`, `ps`, `which`, `pwd`, `realpath`, `strings`, and read-only `git` (`log`, `diff`, `status`, `show`, `rev-parse`, `ls-files`, `rev-list`, `describe`).",
-	"- Keep allowlisted commands as clean single commands or pipes of allowlisted commands (e.g. `grep ... | head`, `git ls-files | grep ...`) without `;`, `&&`, `||`, or non-allowlisted pipe stages (`rg`, `find`, `sed`, `awk`, `sort`, `uniq`) so they stay on the fast path.",
-	"- Batch related non-fast-path commands (rg, find, python3, tests, builds) into one run_command call instead of firing many tiny calls.",
 	"- Keep run_command and MCP outputs under ~10 KB (filter paths, use head) to avoid truncation and an extra read_file round-trip.",
 	"- Minimize separate pi_* MCP calls; batch multiple Pi tool operations in one pi_codemode call when available.",
 ] as const;
