@@ -3,6 +3,7 @@ import { getCurrentSystemPrompt, type Context, type Message } from "@earendil-wo
 
 import { wellFormedString } from "../acp/bounded-stream.js";
 import { AntigravityAcpError } from "../acp/errors.js";
+import { isNativeToolMirrorMessage, stripNativeToolMirrorHeader } from "./native-tool-mirror.js";
 
 /** Antigravity keeps about the first 192 KB of one user input and cuts the
  * rest, for the model too (measured 2026-10-17, server 1.4.0: a 400k-character
@@ -786,7 +787,8 @@ function historyEntries(messages: Message[], start: number, end: number, current
 
 function findLatestUserIndex(messages: Message[]): number {
 	for (let index = messages.length - 1; index >= 0; index--) {
-		if (messages[index]?.role === "user") return index;
+		const message = messages[index];
+		if (message?.role === "user" && !isNativeToolMirrorMessage(message)) return index;
 	}
 	return -1;
 }
@@ -794,7 +796,13 @@ function findLatestUserIndex(messages: Message[]): number {
 function formatMessage(message: Message): HistoryEntry[] {
 	// System content/sections are replayed separately as trusted instructions.
 	if (message.role === "system") return [];
-	if (message.role === "user") return [{ label: "## User", body: contentText(message.content), user: true }];
+	if (message.role === "user") {
+		const text = contentText(message.content);
+		if (isNativeToolMirrorMessage(message)) {
+			return [{ label: "## Native tool activity (Antigravity)", body: stripNativeToolMirrorHeader(text), toolResult: true }];
+		}
+		return [{ label: "## User", body: text, user: true }];
+	}
 	if (message.role === "assistant") {
 		const texts: string[] = [];
 		const calls: HistoryEntry[] = [];

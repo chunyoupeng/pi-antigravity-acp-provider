@@ -17,6 +17,7 @@ import { type Component, Image, Text, type TuiMouseEvent, stripTerminalSequences
 import { structuredPatch } from "diff";
 
 import type { AcpToolActivity } from "../src/acp/events.js";
+import { formatNativeToolMirror, NATIVE_TOOL_MIRROR_TYPE } from "../src/stream/native-tool-mirror.js";
 import { captureWorkspaceBaseline, collectWorkspaceChanges, type WorkspaceBaseline } from "./workspace-changes.js";
 
 export const TOOL_ACTIVITY_ENTRY = "antigravity-acp-tool-activity";
@@ -177,7 +178,28 @@ export function registerToolActivity(
 	const readGroups = new Map<string, ReadGroup>();
 	const activeCalls = new Map<string, string>();
 	const turnRows = new Set<ToolRow>();
+	const pendingMirrorRows = new Map<string, ToolRow>();
+	const mirroredRowIds = new Set<string>();
 	let activeReadGroup: ReadGroup | undefined;
+	const flushNativeToolMirror = () => {
+		if (pendingMirrorRows.size === 0 || typeof pi.sendMessage !== "function") return;
+		const batch = [...pendingMirrorRows.values()];
+		for (const rowId of pendingMirrorRows.keys()) {
+			mirroredRowIds.add(rowId);
+		}
+		pendingMirrorRows.clear();
+		const content = formatNativeToolMirror(batch.map((row) => row.latest));
+		if (!content) return;
+		pi.sendMessage(
+			{
+				customType: NATIVE_TOOL_MIRROR_TYPE,
+				content,
+				display: false,
+				details: { count: batch.length },
+			},
+			{ triggerTurn: false },
+		);
+	};
 	let activeSessionId: string | undefined;
 	/** Visible assistant text streamed since the last new row; the next row starts a new read group. */
 	let textSinceLastRow = false;
@@ -308,6 +330,8 @@ export function registerToolActivity(
 		readGroups.clear();
 		activeCalls.clear();
 		turnRows.clear();
+		pendingMirrorRows.clear();
+		mirroredRowIds.clear();
 		activeReadGroup = undefined;
 		textSinceLastRow = false;
 		activeSessionId = ctx.sessionManager.getSessionId?.();
@@ -391,11 +415,15 @@ export function registerToolActivity(
 			sealReadGroup();
 		}
 	});
+	pi.on("turn_end", () => {
+		flushNativeToolMirror();
+	});
 	pi.on("agent_start", () => {
 		refreshCollapse();
 		refreshBaseline();
 	});
 	pi.on("agent_end", () => {
+		flushNativeToolMirror();
 		refreshCollapse();
 		sealReadGroup();
 		const endedAt = Date.now();
@@ -654,6 +682,9 @@ export function registerToolActivity(
 			}
 		}
 		turnRows.add(row);
+		if (finished && !mirroredRowIds.has(rowId)) {
+			pendingMirrorRows.set(rowId, row);
+		}
 		pi.appendEntry(TOOL_ACTIVITY_ENTRY, data);
 		if (finished && !wasFinished) {
 			const before = baseline;

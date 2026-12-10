@@ -63,6 +63,7 @@ import {
 import type { PermissionMode } from "./config.js";
 import { MAX_TEXT_RESULT_BYTES, resolveAcpModelId, resolveAcpThinking } from "./models.js";
 import { type PromptParts, buildPromptParts, currentSystemInstructions } from "./stream/context.js";
+import { isNativeToolMirrorMessage } from "./stream/native-tool-mirror.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { contextUsage, usageFromPrompt, withContextUsage } from "./stream/usage.js";
 import { RuntimeMetrics } from "./status.js";
@@ -698,6 +699,9 @@ export class AntigravityRuntime {
 				binding.expectedAssistantFingerprint === messageFingerprint(expected)
 			) {
 				unseenStart += 1;
+				while (isNativeToolMirrorMessage(context.messages[unseenStart])) {
+					unseenStart += 1;
+				}
 			}
 			let parts = adaptPromptToCapabilities(
 				buildPromptParts(context, fresh, unseenStart),
