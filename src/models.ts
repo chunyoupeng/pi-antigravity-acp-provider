@@ -10,10 +10,10 @@ export const API_ID = "antigravity-acp";
 /** Cap inline base64 image payloads at 512 KiB and 1536px (2x2 Gemini 768px tiles). */
 export const MAX_IMAGE_BYTES = 512 * 1024;
 export const MAX_IMAGE_DIMENSION = 1536;
-/** Unpatched `agy acp` checkpoints around 256k; the provider patches a private
- * copy of `agy` up to 544k (leaving the official binary untouched), so Pi can
- * compact cleanly around 512k before the harness summarizes on its own. */
-export const CONTEXT_WINDOW = 512_000;
+/** Official unmodified `agy 1.5.29` natively runs past 509k tokens without
+ * checkpointing; advertise 480k so Pi compacts cleanly before crossing 512k
+ * (leaving margin for in-turn growth and avoiding the 900k 1.8x tier). */
+export const CONTEXT_WINDOW = 480_000;
 /** Cap bridged Pi tool text inline at 46 KiB and save larger output to a
  * temporary file with a read_file continuation note. */
 export const MAX_TEXT_RESULT_BYTES = 46 * 1024;

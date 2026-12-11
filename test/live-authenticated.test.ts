@@ -20,7 +20,7 @@ const model: Model<"antigravity-acp"> = {
 	reasoning: false,
 	input: ["text", "image"],
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 512_000,
+	contextWindow: 240_000,
 	maxTokens: 65_536,
 };
 

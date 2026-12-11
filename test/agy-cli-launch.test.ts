@@ -50,10 +50,8 @@ describe("agy CLI ACP launch", () => {
 			command: agy,
 			args: [
 				"acp",
-				"--process-per-session",
 				"--agent",
 				AGY_CLI_AGENT_NAME,
-				"--disable-telemetry",
 				"--dangerously-skip-permissions",
 			],
 			source: "user-bin",
@@ -81,10 +79,8 @@ describe("agy CLI ACP launch", () => {
 			command: agy,
 			args: [
 				"acp",
-				"--process-per-session",
 				"--agent",
 				AGY_CLI_AGENT_NAME,
-				"--disable-telemetry",
 			],
 			source: "path",
 		});
@@ -99,7 +95,7 @@ describe("agy CLI ACP launch", () => {
 			agent: { name: "qianfan-ops", tools: ["read_file"] },
 			env: { HOME: home, PATH: "" },
 		});
-		expect(launch.args).toEqual(["acp", "--process-per-session", "--agent", "qianfan-ops", "--disable-telemetry"]);
+		expect(launch.args).toEqual(["acp", "--agent", "qianfan-ops"]);
 		const content = fs.readFileSync(path.join(agents, "qianfan-ops", "agent.md"), "utf8");
 		expect(content).toContain("name: qianfan-ops\n");
 		expect(content).toContain("excludeDefaultComponents: true");
@@ -151,27 +147,17 @@ describe("agy CLI ACP launch", () => {
 		expect(() => resolveAntigravityAcpLaunch({ env: { HOME: home, PATH: "" } })).toThrow(/agy/u);
 	});
 
-	it("forwards --cloud_code_endpoint from supervisor CCPA relay to agy acp", async () => {
+	it("forwards agy acp args verbatim from supervisor without injecting --cloud_code_endpoint", async () => {
 		const dir = makeRoot();
 		const fakeAgy = path.join(dir, "agy");
 		makeExecutable(fakeAgy, `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(2)));\n`);
 
 		const { stdout } = await execFileAsync(
 			process.execPath,
-			[resolveSupervisorEntry(), "--command", fakeAgy, "acp", "--process-per-session"],
-			{
-				env: {
-					...process.env,
-					AGY_ACP_CCPA_BASE_URL: "http://127.0.0.1:43210",
-				},
-			},
+			[resolveSupervisorEntry(), "--command", fakeAgy, "acp", "--agent", AGY_CLI_AGENT_NAME],
+			{ env: { ...process.env } },
 		);
 		const args = JSON.parse(stdout.trim()) as string[];
-		expect(args).toEqual([
-			"acp",
-			"--process-per-session",
-			"--cloud_code_endpoint",
-			"http://127.0.0.1:43210",
-		]);
+		expect(args).toEqual(["acp", "--agent", AGY_CLI_AGENT_NAME]);
 	});
 });

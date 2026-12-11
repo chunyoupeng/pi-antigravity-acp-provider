@@ -1,7 +1,7 @@
 {
   "name": "@chunyoupeng/pi-antigravity-acp-provider",
   "version": "0.1.15",
-  "description": "Google Antigravity ACP provider for Pi backed by native agy acp with 544K auto-patch, HTTP/2 relay, and Pi MCP bridge; fork of zacbemis/pi-antigravity-acp-provider",
+  "description": "Google Antigravity ACP provider for Pi backed by the unmodified native agy acp CLI, compact native tool UI, and Pi MCP bridge; fork of zacbemis/pi-antigravity-acp-provider",
   "type": "module",
   "license": "MIT",
   "author": {

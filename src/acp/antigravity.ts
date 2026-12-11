@@ -4,23 +4,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { AntigravityAcpError } from "./errors.js";
-import { resolvePatchedAgyBinary, type AgyPatchStatus } from "./agy-patch.js";
-export {
-	AGY_DEFAULT_MAX_TOKEN_LIMIT,
-	AGY_PATCH_ENABLED_ENV,
-	AGY_PATCH_MAX_TOKEN_LIMIT,
-	inspectAndPatchAgyBinary,
-	isAgyPatchEnabled,
-	readCachedAgyPatchState,
-	resolvePatchedAgyBinary,
-	resolvePatchedRuntimeDir,
-	type AgyBinaryPatchInspection,
-	type AgyPatchState,
-	type AgyPatchStatus,
-	type ResolvedAgyBinary,
-} from "./agy-patch.js";
 
-export const AGY_CLI_AGENT_NAME = "pi-acp-bridge";
+export const AGY_CLI_AGENT_NAME = "acp-agent";
 export const AGY_CLI_NATIVE_TOOLS = [
 	"read_file",
 	"write_file",
@@ -46,7 +31,7 @@ export const DEFAULT_AGY_CLI_AGENT: AgyCliAgent = { name: AGY_CLI_AGENT_NAME, to
 function agyCliAgentMarkdown(agent: AgyCliAgent): string {
 	return `---
 name: ${agent.name}
-description: Minimal Antigravity ACP agent for Pi (native ${agent.tools.join(", ")} plus Pi MCP bridge)
+description: Minimal coding agent with native ${agent.tools.join(", ")} and MCP tools
 mainAgent: true
 excludeDefaultComponents: true
 tools:
@@ -64,8 +49,6 @@ export interface AntigravityLaunch {
 	command: string;
 	args: string[];
 	source: "env" | "user-bin" | "path";
-	officialCommand?: string;
-	patchStatus?: AgyPatchStatus;
 }
 
 export interface AntigravityLaunchOptions {
@@ -123,22 +106,16 @@ function buildAgyCliLaunch(
 ): AntigravityLaunch {
 	const agent = options.agent ?? DEFAULT_AGY_CLI_AGENT;
 	ensureAgyCliCustomAgent(options.env, agent);
-	const resolved = resolvePatchedAgyBinary(officialCommand, {
-		...(options.env !== undefined ? { env: options.env } : {}),
-	});
 	const args = [
 		"acp",
-		"--process-per-session",
 		"--agent",
 		agent.name,
-		"--disable-telemetry",
 	];
 	if (options.dangerouslySkipPermissions) args.push("--dangerously-skip-permissions");
 	return {
-		command: resolved.command,
+		command: officialCommand,
 		args,
 		source,
-		...(resolved.status === "patched" ? { officialCommand, patchStatus: resolved.status } : {}),
 	};
 }
 

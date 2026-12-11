@@ -14,7 +14,8 @@ import { hasAntigravityAuth } from "./acp/antigravity.js";
 import { API_ID, CONTEXT_WINDOW, FALLBACK_MODELS, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, projectModels, PROVIDER_ID } from "./models.js";
 import { AntigravityRuntime, MANAGED_AUTH_MARKER } from "./runtime.js";
 
-export const DEFAULT_MODEL_CATALOG_TTL_MS = 6 * 3_600_000;
+/** Disable periodic background model refresh by default; stored catalogs stay valid until forced or schema changes. */
+export const DEFAULT_MODEL_CATALOG_TTL_MS = 0;
 /** Bumped when model projection changes (e.g. non-Gemini reasoning families) so
  * stale cached catalogs from older builds are re-discovered automatically. */
 export const MODEL_CATALOG_SCHEMA_TAG = "antigravity-acp-v3";
@@ -168,8 +169,7 @@ export function createAntigravityProvider(
 						context.stored.etag === MODEL_CATALOG_SCHEMA_TAG &&
 						typeof checkedAt === "number" &&
 						checkedAt > 0 &&
-						catalogTtlMs > 0 &&
-						Date.now() - checkedAt < catalogTtlMs
+						(catalogTtlMs <= 0 || Date.now() - checkedAt < catalogTtlMs)
 					) {
 						hasFreshStoredCatalog = true;
 					}
@@ -182,10 +182,7 @@ export function createAntigravityProvider(
 					: context.credential?.type === "oauth"
 						? MANAGED_AUTH_MARKER
 						: undefined;
-			if (hasFreshStoredCatalog) {
-				void runtime.prewarm?.(key, context.signal).catch(() => undefined);
-				return;
-			}
+			if (hasFreshStoredCatalog) return;
 			let discovered;
 			try {
 				discovered = projectModels(await runtime.discoverModels(key, context.signal));

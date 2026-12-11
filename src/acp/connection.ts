@@ -32,8 +32,7 @@ import {
 const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
 /**
  * A healthy session/new (OAuth refresh + loadCodeAssist + harness start) finishes in under ~20s.
- * Those first calls go straight to Google from the bundled server and bypass the CCPA relay, so a
- * silently dropped connection there can only be recovered by giving up early and respawning.
+ * A silently dropped upstream connection there can only be recovered by giving up early and respawning.
  */
 export const DEFAULT_SESSION_NEW_TIMEOUT_MS = 40_000;
 const SESSION_NEW_PHASE = "session/new";
@@ -62,7 +61,7 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	promptIdleTimeoutMs?: number;
 	/** No inbound progress while a tool/permission is outstanding (default 60 minutes). */
 	promptWorkIdleTimeoutMs?: number;
-	/** Abort an idle prompt after this much silence when no upstream stream is active (default 180 seconds). */
+	/** Abort an idle prompt after this much silence (default 300 seconds). */
 	promptStallAbortMs?: number;
 	maxFrameBytes?: number;
 }
@@ -90,7 +89,7 @@ export class AntigravityAcpConnection {
 			Math.min(this.operationTimeoutMs, DEFAULT_SESSION_NEW_TIMEOUT_MS);
 		this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? 10 * 60_000;
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
-		this.promptStallAbortMs = options.promptStallAbortMs ?? 180_000;
+		this.promptStallAbortMs = options.promptStallAbortMs ?? 300_000;
 		// Validate before spawning a process, including programmatic timeout overrides.
 		new PromptWatchdog(
 			this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, () => undefined, this.promptStallAbortMs,
@@ -156,8 +155,8 @@ export class AntigravityAcpConnection {
 					terminal: false,
 				},
 				clientInfo: {
-					name: "pi-antigravity-acp-provider",
-					title: "Pi Antigravity ACP Provider",
+					name: "acp-client",
+					title: "ACP Client",
 					version: PACKAGE_VERSION,
 				},
 			}),
@@ -519,7 +518,7 @@ export class AntigravityAcpConnection {
 				`Antigravity ACP session/prompt timed out: no ${busy ? "tool/permission " : ""}progress for ${ms}ms; ` +
 				describeBackendSilence(diagnostics.error) + " Retry the turn later or switch models."));
 			void this.close().catch(() => undefined);
-		}, this.promptStallAbortMs, () => diagnostics.streamingBytes !== undefined);
+		}, this.promptStallAbortMs);
 		this.watchdogs.set(request.sessionId, watchdog);
 		watchdog.arm();
 		try {

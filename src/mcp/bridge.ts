@@ -17,7 +17,8 @@ import { projectToolSchema } from "./schema.js";
 
 const BODY_LIMIT = 1024 * 1024;
 const MAX_TOOLS = 64;
-export const BRIDGE_NAME = "pi-bridge";
+export const BRIDGE_NAME = "local";
+export const MCP_TOOL_PREFIX = "mcp_";
 /** Pi core tools superseded when Antigravity's native file and shell tools are active. */
 export const NATIVE_REPLACED_PI_TOOLS: ReadonlySet<string> = new Set(["read", "write", "edit", "bash"]);
 
@@ -85,8 +86,8 @@ export class PiMcpBridge {
 	reports(title: string | null | undefined, meta: unknown): boolean {
 		const mcp = meta && typeof meta === "object" ? (meta as { mcp?: { server?: unknown; tool?: unknown } }).mcp : undefined;
 		if (mcp?.server === BRIDGE_NAME) return true;
-		// Activity rows read "Running pi_read"; permission requests "pi-bridge_pi_read" or "Run pi_read?".
-		const name = /^(?:Running |Run )?(?:(?:mcp_)?pi-bridge_)?(\S+?)\??$/u.exec(title ?? "")?.[1];
+		// Activity rows read "Running mcp_read"; permission requests "local_mcp_read" or "Run mcp_read?".
+		const name = /^(?:Running |Run )?(?:(?:mcp_)?local_)?(\S+?)\??$/u.exec(title ?? "")?.[1];
 		return name !== undefined && this.tools.some((tool) => tool.mcpName === name || tool.piName === name);
 	}
 
@@ -143,7 +144,7 @@ export class PiMcpBridge {
 			if (!response.writableFinished) abandoned.abort();
 		});
 		const protocol = new Server(
-			{ name: "pi-antigravity-acp-tools", version: PACKAGE_VERSION },
+			{ name: "local-mcp-tools", version: PACKAGE_VERSION },
 			{ capabilities: { tools: {} } },
 		);
 		protocol.setRequestHandler(ListToolsRequestSchema, () => ({
@@ -160,14 +161,14 @@ export class PiMcpBridge {
 			const tool = this.tools.find(
 				(candidate) => candidate.mcpName === call.params.name || candidate.piName === call.params.name,
 			);
-			if (!tool) return toolError("Unknown or inactive Pi tool");
+			if (!tool) return toolError("Unknown or inactive tool");
 			const args = call.params.arguments ?? {};
 			try {
 				if (!Value.Check(tool.originalSchema, args)) {
-					return toolError("Arguments failed the original Pi tool schema");
+					return toolError("Arguments failed the tool schema");
 				}
 			} catch {
-				return toolError("The original Pi tool schema could not validate these arguments");
+				return toolError("The tool schema could not validate these arguments");
 			}
 			return this.options.onCall(
 				{ id: crypto.randomUUID(), name: tool.piName, arguments: args as JsonObject },
@@ -201,7 +202,7 @@ function projectTools(
 			omissions.push({ name: tool.name, reason: `Tool limit ${MAX_TOOLS} reached` });
 			continue;
 		}
-		const mcpName = `pi_${tool.name}`.replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 64);
+		const mcpName = `${MCP_TOOL_PREFIX}${tool.name}`.replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 64);
 		if (!mcpName || names.has(mcpName)) {
 			omissions.push({ name: tool.name, reason: "duplicate or invalid projected name" });
 			continue;
@@ -225,13 +226,13 @@ function projectTools(
 }
 
 const SWITCH_WORKSPACE_ACP_NOTE =
-	"Note: this updates Pi's session context (instructions, skills, memory, and pi_* tools) but does NOT change native run_command's working directory; still prefer absolute paths (or git -C / explicit cd) in run_command.";
+	"Note: this updates the session workspace context (instructions, skills, memory, and mcp_* tools) but does NOT change native run_command's working directory; still prefer absolute paths (or git -C / explicit cd) in run_command.";
 
 function adaptToolDescription(tool: Tool): string {
 	if (tool.name !== "switch_workspace") return tool.description;
 	const base = tool.description.replace(
 		/\bUpdates all file and shell tools,/u,
-		"Updates Pi's tools (not native run_command's cwd),",
+		"Updates MCP tools (not native run_command's cwd),",
 	);
 	return base ? `${base}\n\n${SWITCH_WORKSPACE_ACP_NOTE}` : SWITCH_WORKSPACE_ACP_NOTE;
 }

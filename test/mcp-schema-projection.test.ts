@@ -26,7 +26,7 @@ function omitted(parameters: unknown, reason: string): void {
 	expect(bridge.omissions).toEqual([{ name: "probe", reason: `schema omitted (${reason})` }]);
 	expect(planToolProjection([input])).toEqual(bridge.omissions);
 	const [rows, omissions] = JSON.parse(bridge.fingerprint);
-	expect(rows.map(([name]: [string]) => name)).toEqual(["pi_route"]);
+	expect(rows.map(([name]: [string]) => name)).toEqual(["mcp_route"]);
 	expect(omissions).toEqual(bridge.omissions);
 }
 const property = (value: unknown) => ({ type: "object", properties: { value } });
@@ -170,9 +170,9 @@ describe("MCP schema projection", () => {
 			await client.connect(transport as Parameters<typeof client.connect>[0]);
 			const catalog = await client.listTools();
 			expect(catalog.tools[0]?.inputSchema.properties?.provider).toMatchObject({ anyOf: [{ const: "antigravity-acp" }, { const: "other" }] });
-			expect((await client.callTool({ name: "pi_route", arguments: { provider: "invalid" } })).isError).toBe(true);
+			expect((await client.callTool({ name: "mcp_route", arguments: { provider: "invalid" } })).isError).toBe(true);
 			expect(onCall).not.toHaveBeenCalled();
-			expect((await client.callTool({ name: "pi_route", arguments: { provider: "antigravity-acp" } })).isError).toBeFalsy();
+			expect((await client.callTool({ name: "mcp_route", arguments: { provider: "antigravity-acp" } })).isError).toBeFalsy();
 			expect(onCall).toHaveBeenCalledOnce();
 		} finally { await client.close(); await bridge.close(); }
 	});

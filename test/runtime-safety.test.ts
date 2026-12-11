@@ -522,23 +522,81 @@ describe("execution error self-healing", () => {
 	});
 });
 
-describe("warm connection pool", () => {
-	it("reuses the connection from discoverModels or prewarm instead of spawning a second ACP process on the first turn", async () => {
+describe("idle connection cleanup", () => {
+	it("closes the temporary connection after discoverModels without keeping a warm pool", async () => {
 		const { runtime, connections } = setup();
 		const models = await runtime.discoverModels("test-key");
 		expect(models.length).toBeGreaterThan(0);
 		expect(connections).toHaveLength(1);
+		expect(connections[0]?.process.alive).toBe(false);
+	});
 
-		const response = await turn(runtime, [user("hello")], "warm-discover");
-		expect(response.stopReason).toBe("stop");
-		expect(connections).toHaveLength(1);
+	it("releases idle bindings for other sessions via releaseOtherIdleBindings", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-switch-release-")); roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const { runtime, connections } = setup("default", "yolo", store);
 
-		// Also verify explicit prewarm() before a second session's first turn.
-		await runtime.prewarm("test-key");
+		expect((await turn(runtime, [user("first")], "session-a")).stopReason).toBe("stop");
+		expect((await turn(runtime, [user("second")], "session-b")).stopReason).toBe("stop");
 		expect(connections).toHaveLength(2);
-		const second = await turn(runtime, [user("hello")], "warm-prewarm");
+		expect(connections[0]?.process.alive).toBe(true);
+		expect(connections[1]?.process.alive).toBe(true);
+
+		expect(await runtime.releaseOtherIdleBindings("session-b", "session resume")).toBe(1);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect(connections[1]?.process.alive).toBe(true);
+		expect(store.get("session-a")).toBeDefined();
+	});
+
+	it("releases an idle persistent binding via releaseIdleBinding while preserving sessions.json for resume", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-idle-release-")); roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const { runtime, connections } = setup("default", "yolo", store);
+
+		const first = await turn(runtime, [user("hello")], "dream-session");
+		expect(first.stopReason).toBe("stop");
+		expect(connections).toHaveLength(1);
+		expect(connections[0]?.process.alive).toBe(true);
+		expect(store.get("dream-session")).toBeDefined();
+
+		expect(await runtime.releaseIdleBinding("dream-session", "idle dream completed")).toBe(true);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("dream-session")).toBeDefined();
+
+		const second = await turn(runtime, [user("hello"), first, user("inspect meta")], "dream-session");
 		expect(second.stopReason).toBe("stop");
 		expect(connections).toHaveLength(2);
+		const echoed = JSON.parse(second.content.find((b) => b.type === "text")?.text ?? "{}");
+		expect(echoed.sessionId).toBe(store.get("dream-session")?.acpSessionId);
+	});
+
+	it("auto-closes an idle persistent binding after idleCloseMs while keeping the saved session", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-idle-timeout-")); roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const connections: AntigravityAcpConnection[] = [];
+		const runtime = new AntigravityRuntime(
+			(options) => {
+				const connection = new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent, "default"] });
+				connections.push(connection);
+				return connection;
+			},
+			"yolo",
+			store,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			80,
+		);
+		runtimes.push(runtime);
+
+		const first = await turn(runtime, [user("hello")], "idle-timeout-session");
+		expect(first.stopReason).toBe("stop");
+		expect(connections[0]?.process.alive).toBe(true);
+		await vi.waitFor(() => expect(connections[0]?.process.alive).toBe(false), { timeout: 2_000 });
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("idle-timeout-session")).toBeDefined();
 	});
 });
 
@@ -565,35 +623,12 @@ describe("session/new stall recovery", () => {
 		expect(connections[0]?.process.alive).toBe(false);
 	});
 
-	it("prewarm runs the first session/new in the background and retries a stalled one", async () => {
-		const { runtime, connections, sessionNews } = setupWithSessionNewTimeout("session-timeout-once");
-		await runtime.prewarm("test-key");
-		expect(sessionNews()).toBe(2);
-		expect(connections).toHaveLength(2);
-		expect(connections[0]?.process.alive).toBe(false);
-		const message = await turn(runtime, [user("hello")]);
-		expect(message.stopReason).toBe("stop");
-		// The turn reused the warm process; no extra spawn was needed.
-		expect(connections).toHaveLength(2);
-	});
-
-	it("keeps a spare warm process after a binding consumes one", async () => {
-		const { runtime, connections, sessionNews } = setupWithSessionNewTimeout("session-timeout-once");
-		runtime.setWarmReplenishment(true);
-		const message = await turn(runtime, [user("hello")]);
-		expect(message.stopReason).toBe("stop");
-		expect(connections).toHaveLength(2);
-		await vi.waitFor(() => expect(connections).toHaveLength(3), { timeout: 6_000 });
-		await vi.waitFor(() => expect(sessionNews()).toBe(3), { timeout: 6_000 });
-		expect(connections[2]?.process.alive).toBe(true);
-	}, 10_000);
-
 	it("gives up after bounded attempts when session/new keeps stalling", async () => {
 		const { runtime, connections, sessionNews } = setupWithSessionNewTimeout("session-timeout");
 		const message = await turn(runtime, [user("hello")]);
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toContain("session/new timed out after 150ms");
-		expect(sessionNews()).toBe(3);
+		expect(sessionNews()).toBe(2);
 		await vi.waitFor(() => expect(connections.every((connection) => !connection.process.alive)).toBe(true));
 	});
 });

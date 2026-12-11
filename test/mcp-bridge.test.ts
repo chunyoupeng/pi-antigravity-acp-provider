@@ -30,12 +30,12 @@ describe("PiMcpBridge", () => {
 		try {
 			await client.connect(transport as Parameters<typeof client.connect>[0]);
 			const catalog = await client.listTools();
-			expect(catalog.tools.map((tool) => tool.name)).toEqual(["pi_echo"]);
+			expect(catalog.tools.map((tool) => tool.name)).toEqual(["mcp_echo"]);
 			expect(catalog.tools[0]?._meta).toEqual({ "antigravity/alwaysLoad": true });
-			const invalid = await client.callTool({ name: "pi_echo", arguments: { text: 7 } });
+			const invalid = await client.callTool({ name: "mcp_echo", arguments: { text: 7 } });
 			expect(invalid.isError).toBe(true);
 			expect(onCall).not.toHaveBeenCalled();
-			const valid = await client.callTool({ name: "pi_echo", arguments: { text: "hello" } });
+			const valid = await client.callTool({ name: "mcp_echo", arguments: { text: "hello" } });
 			expect(valid.content).toEqual([{ type: "text", text: "hello" }]);
 			expect(onCall).toHaveBeenCalledOnce();
 			const validBare = await client.callTool({ name: "echo", arguments: { text: "world" } });
@@ -55,13 +55,13 @@ describe("PiMcpBridge", () => {
 
 	it("recognizes Antigravity activity rows and permission prompts for its own bridged calls", () => {
 		const bridge = new PiMcpBridge({ tools, onCall: vi.fn() });
-		expect(bridge.reports("Running pi_echo", undefined)).toBe(true);
-		expect(bridge.reports("Run pi_echo?", undefined)).toBe(true);
-		expect(bridge.reports("Running pi-bridge_pi_echo", undefined)).toBe(true);
-		expect(bridge.reports("Run mcp_pi-bridge_pi_echo?", undefined)).toBe(true);
-		expect(bridge.reports("pi-bridge_pi_echo", undefined)).toBe(true);
-		expect(bridge.reports(undefined, { mcp: { server: "pi-bridge", tool: "pi_echo" } })).toBe(true);
-		expect(bridge.reports("Running pi_other", undefined)).toBe(false);
+		expect(bridge.reports("Running mcp_echo", undefined)).toBe(true);
+		expect(bridge.reports("Run mcp_echo?", undefined)).toBe(true);
+		expect(bridge.reports("Running local_mcp_echo", undefined)).toBe(true);
+		expect(bridge.reports("Run mcp_local_mcp_echo?", undefined)).toBe(true);
+		expect(bridge.reports("local_mcp_echo", undefined)).toBe(true);
+		expect(bridge.reports(undefined, { mcp: { server: "local", tool: "mcp_echo" } })).toBe(true);
+		expect(bridge.reports("Running mcp_other", undefined)).toBe(false);
 		expect(bridge.reports("Run search_web?", undefined)).toBe(false);
 		expect(bridge.reports("Running run_command", undefined)).toBe(false);
 	});
@@ -85,7 +85,7 @@ describe("PiMcpBridge", () => {
 		try {
 			await client.connect(transport as Parameters<typeof client.connect>[0]);
 			const catalog = await client.listTools();
-			expect(catalog.tools.map((tool) => tool.name)).toEqual(["pi_codemode", "pi_memory"]);
+			expect(catalog.tools.map((tool) => tool.name)).toEqual(["mcp_codemode", "mcp_memory"]);
 		} finally {
 			await client.close();
 			await bridge.close();
@@ -110,10 +110,11 @@ describe("PiMcpBridge", () => {
 		try {
 			await client.connect(transport as Parameters<typeof client.connect>[0]);
 			const catalog = await client.listTools();
-			const sw = catalog.tools.find((tool) => tool.name === "pi_switch_workspace");
-			expect(sw?.description).toContain("Updates Pi's tools (not native run_command's cwd),");
+			const sw = catalog.tools.find((tool) => tool.name === "mcp_switch_workspace");
+			expect(sw?.description).toContain("Updates MCP tools (not native run_command's cwd),");
 			expect(sw?.description).toContain("does NOT change native run_command's working directory");
 			expect(sw?.description).toContain("prefer absolute paths");
+			expect(sw?.description).not.toContain("Pi");
 		} finally {
 			await client.close();
 			await bridge.close();

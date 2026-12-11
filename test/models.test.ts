@@ -203,26 +203,21 @@ describe("projectModels", () => {
 			});
 
 			let discoverCalls = 0;
-			let prewarmCalls = 0;
 			runtime.discoverModels = async () => {
 				discoverCalls += 1;
 				return [{ modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (High)" }];
-			};
-			runtime.prewarm = async () => {
-				prewarmCalls += 1;
 			};
 			await provider.refreshModels?.({
 				allowNetwork: true,
 				signal: new AbortController().signal,
 				credential: { type: "oauth", refresh: "r", access: "a", expires: 999999 },
-				stored: { models: [storedModel], checkedAt: Date.now(), etag: MODEL_CATALOG_SCHEMA_TAG },
+				stored: { models: [storedModel], checkedAt: Date.now() - 24 * 3_600_000, etag: MODEL_CATALOG_SCHEMA_TAG },
 				publish: async ({ update }) => {
 					update?.();
 					return true;
 				},
 			});
 			expect(discoverCalls).toBe(0);
-			expect(prewarmCalls).toBe(1);
 
 			// Stale schema tag or force=true bypasses the TTL shortcut.
 			await provider.refreshModels?.({

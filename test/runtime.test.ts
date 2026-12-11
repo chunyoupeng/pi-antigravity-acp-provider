@@ -109,7 +109,7 @@ describe("AntigravityRuntime", () => {
 			for await (const _event of writer.stream) void _event;
 			const content = writer.message.content[0];
 			if (content?.type !== "text") throw new Error("missing echoed prompt");
-			expect(JSON.parse(content.text)).toEqual([{ type: "text", text: "# Pi session instructions\n\nAGENTS.md rules\n\nKeep changes small" }, { type: "text", text: "inspect context" }]);
+			expect(JSON.parse(content.text)).toEqual([{ type: "text", text: "# Session instructions\n\nAGENTS.md rules\n\nKeep changes small" }, { type: "text", text: "inspect context" }]);
 		} finally {
 			await runtime.close();
 		}

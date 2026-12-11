@@ -246,7 +246,7 @@ for await (const line of rl) {
 		// Handoffs carry the original request explicitly, but tell the agent not
 		// to repeat completed actions. Model that instruction rather than treating
 		// scenario keywords in the replayed request as a fresh tool invocation.
-		const continuing = params.prompt.some((block) => block.type === "text" && block.text.startsWith("Continue the current Pi user request"));
+		const continuing = params.prompt.some((block) => block.type === "text" && block.text.startsWith("Continue the current user request"));
 		if (scenario === "mode-drift" || scenario === "config-options-mode-drift") {
 			mode = "yolo";
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
@@ -321,7 +321,7 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
 		}
-		if (text.includes("[Pi context replay part ")) {
+		if (text.includes("[Context replay part ")) {
 			if (scenario === "warmup-hang") {
 				hangingPromptId = id;
 				continue;
@@ -440,7 +440,7 @@ for await (const line of rl) {
 				method: "session/request_permission",
 				params: {
 					sessionId: params.sessionId,
-					toolCall: { toolCallId: "mcp-1", title: "pi-bridge_pi_echo", kind: "other", rawInput: { text: "x" } },
+					toolCall: { toolCallId: "mcp-1", title: "local_mcp_echo", kind: "other", rawInput: { text: "x" } },
 					options: [
 						{ optionId: "allow_always", name: "Allow Always", kind: "allow_always" },
 						{ optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -551,7 +551,7 @@ async function invokeMcpTool(server, text, abandonAfterMs) {
 	try {
 		await client.connect(transport);
 		const result = await client.callTool(
-			{ name: "pi_echo", arguments: { text } },
+			{ name: "mcp_echo", arguments: { text } },
 			undefined,
 			abandonAfterMs === undefined ? undefined : { timeout: abandonAfterMs },
 		);

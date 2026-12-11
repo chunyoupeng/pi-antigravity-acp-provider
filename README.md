@@ -1,13 +1,12 @@
 # @chunyoupeng/pi-antigravity-acp-provider
 
-A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity** backed by the native `agy acp` CLI, with automatic 544K context-window patching, an HTTP/2 multiplexed CCPA relay, compact native tool rendering, and an authenticated loopback MCP bridge for Pi extension tools.
+A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity** backed by the unmodified native `agy acp` CLI, with compact native tool rendering and an authenticated loopback MCP bridge for Pi extension tools.
 
 This is a fork of [zacbemis/pi-antigravity-acp-provider](https://github.com/zacbemis/pi-antigravity-acp-provider). Compared to upstream:
 
-- Launches native `agy acp` (`--process-per-session --agent pi-acp-bridge --disable-telemetry`) instead of downloading and maintaining a separate `agy_acp_server.par` runtime catalog.
-- Auto-provisions a minimal `pi-acp-bridge` custom agent under `$GEMINI_HOME/antigravity-cli/agents/pi-acp-bridge/agent.md` (`excludeDefaultComponents: true`, keeping the CCPA-required `<identity>` header and native `read_file`, `write_file`, `edit_file`, `run_command` tools) while exposing non-core Pi and extension tools over an authenticated loopback MCP bridge (`pi-bridge`).
-- On macOS ARM64, automatically patches a private copy of `agy` to raise `utils.GetCheckpointConfig` from 256K to 544K without ever modifying the official binary, so Pi can manage a 512K context window and compact cleanly before the harness checkpoints on its own.
-- Runs a local HTTP/2 multiplexed CCPA relay (`src/acp/ccpa-relay.mjs`) with direct, HTTP, and SOCKS5 proxy support, transparent HTTP/1.1 fallback, retry handling, and streaming heartbeats.
+- Launches unmodified native `agy acp` (`--agent acp-agent`) in single-process mode without binary patching or local HTTP/CCPA relaying, instead of downloading and maintaining a separate `agy_acp_server.par` runtime catalog.
+- Auto-provisions a minimal `acp-agent` custom agent under `$GEMINI_HOME/antigravity-cli/agents/acp-agent/agent.md` (`excludeDefaultComponents: true`, keeping the CCPA-required `<identity>` header and native `read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `generate_image` tools) while exposing non-core Pi and extension tools over an authenticated loopback MCP bridge (`local`, `mcp_*` prefix).
+- Spawns `agy acp` on demand when a turn runs (no idle background prewarm or spare connection pool), releases idle processes after 1 hour / dream completion / session switches, and preserves `sessions.json` for `session/resume`.
 - Renders native tool activity with Pi's shell/file/diff renderers, pre-computing compact diffs on ingestion, caching row renders, showing full uncollapsed edit diffs, stripping `agy` command timestamps, and summarizing reads as `Read N lines`.
 - Prunes idle Antigravity CLI conversation history (`$GEMINI_HOME/antigravity-cli/{conversations,brain}/`) that no saved Pi session references.
 
@@ -17,13 +16,12 @@ The provider ID, command name, and config directory are the same as upstream, so
 
 ## Features
 
-- **Native `agy acp` runtime:** resolves `AGY_ACP_BIN`, `~/.local/bin/agy`, or `agy` on `PATH`, and automatically maintains the minimal `pi-acp-bridge` custom agent.
-- **Automatic 544K context-window patcher (`src/acp/agy-patch.ts`):** inspects `utils.GetCheckpointConfig` on macOS ARM64 binaries, copies and ad-hoc codesigns a patched binary under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/runtime/`, re-checks automatically when `agy` updates, and cleans up the private copy if upstream natively lifts the 256K cap. Exposes a 512K context window to Pi so Pi's context meter and auto-compaction stay ahead of harness checkpointing. Set `PI_ANTIGRAVITY_PATCH_AGY=0` to disable patching.
-- **Persistent HTTP/2 CCPA relay (`src/acp/ccpa-relay.mjs`):** started by the ACP supervisor and passed via `--cloud_code_endpoint`, multiplexing upstream requests over HTTP/2 (direct or via HTTP/HTTPS/SOCKS5 proxies) with transparent HTTP/1.1 fallback, 5xx retries, and stall diagnostics.
+- **Native `agy acp` runtime:** resolves `AGY_ACP_BIN`, `~/.local/bin/agy`, or `agy` on `PATH`, runs the unmodified official binary directly against Google's endpoints, and automatically maintains the minimal `acp-agent` custom agent.
+- **480K Pi-managed context window:** leverages official `agy 1.5.29`'s native >512K window without binary patching, leaving headroom so Pi compacts cleanly before crossing 512K.
 - **Model & reasoning projection:** collapses Antigravity's effort-qualified ACP model IDs into one Pi model entry; Shift+Tab dynamically selects advertised `low` / `medium` / `high` / `xhigh` tiers via ACP configuration options.
 - **Hybrid tool execution:** core file and shell tools (`read`, `write`, `edit`, `bash`) execute natively through `agy`'s `read_file`, `write_file`, `edit_file`, and `run_command`; all other compatible Pi and extension tools are routed through the authenticated loopback MCP bridge (`pi-bridge`, `pi_` prefix). Bridged tool text over 46 KiB keeps its head inline and saves the full payload to a temporary file; inline images are capped at 512 KiB / 1536px; long-running bridged calls are handed back at 150s before Antigravity's 3-minute MCP deadline and answered on the next prompt.
 - **Compact native tool UI (`extensions/tool-activity.ts`):** renders native file, diff, and shell activity with Pi's built-in renderers, pre-computes compact diffs at ingestion time so session files stay small and redraws stay fast, caches rendered rows, and survives session restore.
-- **Session persistence & lifecycle:** supports ACP protocol v1 via the official TypeScript SDK, streaming, cancellation, usage/quota reporting, persisted session resume/load across Pi restarts, warm connection prewarming, and 7-day unreferenced history cleanup.
+- **Session persistence & lifecycle:** supports ACP protocol v1 via the official TypeScript SDK, streaming, cancellation, usage/quota reporting, persisted session resume/load across Pi restarts, on-demand process startup, and 7-day unreferenced history cleanup.
 - **Permission modes:** supports persisted `default`, `auto-edit`, and `yolo` (default) permission modes with a single-use, fail-closed Pi permission broker in prompting modes.
 - **Instruction preservation:** keeps Pi project instructions (including `AGENTS.md` and named prompt sections) separate from truncated conversation history, up to 256 KiB UTF-8.
 
@@ -66,7 +64,7 @@ Pi loads the local directory without copying it. Restart Pi or run `/reload` aft
 
 1. Optionally run `/antigravity-acp setup` for a CLI/auth preflight and permission mode selection.
 2. Run `/login` → **Sign in with an account** → **Google Antigravity (ACP)** (or authenticate `agy` directly).
-3. Run `/antigravity-acp doctor` to verify CLI resolution, 544K patch status, authentication, and active bindings.
+3. Run `/antigravity-acp doctor` to verify CLI resolution, authentication, and active bindings.
 4. Run `/model` and choose an `antigravity-acp/*` model.
 5. Press **Shift+Tab** to pick the reasoning effort tier advertised by Antigravity.
 
@@ -74,7 +72,7 @@ Pi loads the local directory without copying it. Restart Pi or run `/reload` aft
 
 The provider resolves `agy` in this order: `AGY_ACP_BIN`, `~/.local/bin/agy` (`agy.exe` on Windows), then `PATH`.
 
-Loopback MCP and relay traffic is exempted from proxies in the ACP child environment (`localhost`, `127.0.0.1`, `::1`). Explicit `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) are preserved. On macOS, when none are explicitly set, enabled system HTTP/HTTPS proxy settings are probed automatically; set `PI_ANTIGRAVITY_ACP_PROXY` to an absolute HTTP/HTTPS proxy URL to explicitly override child proxy settings. An explicit `SSL_CERT_FILE` is preserved; otherwise `NIX_SSL_CERT_FILE` or a readable system CA bundle is used when available.
+Loopback MCP traffic is exempted from proxies in the ACP child environment (`localhost`, `127.0.0.1`, `::1`). Explicit `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) are preserved. On macOS, when none are explicitly set, enabled system HTTP/HTTPS proxy settings are probed automatically; set `PI_ANTIGRAVITY_ACP_PROXY` to an absolute HTTP/HTTPS proxy URL to explicitly override child proxy settings. An explicit `SSL_CERT_FILE` is preserved; otherwise `NIX_SSL_CERT_FILE` or a readable system CA bundle is used when available.
 
 ### SSH and headless Google login
 
@@ -93,7 +91,7 @@ On macOS, `agy` stores OAuth credentials in the login Keychain under service `ge
 
 ### Diagnostics & logs
 
-- Redacted ACP server and relay stderr: `$PI_CODING_AGENT_DIR/antigravity-acp-provider/logs/acp-server.log` (rotated to `.1` past 5 MiB).
+- Redacted ACP server stderr: `$PI_CODING_AGENT_DIR/antigravity-acp-provider/logs/acp-server.log` (rotated to `.1` past 5 MiB).
 - Session binding and turn decisions: `$PI_CODING_AGENT_DIR/antigravity-acp-provider/logs/bindings.jsonl` (rotated past 5 MiB).
 - Timeline diagnostic tool: `node scripts/diagnose-session.mjs [session.jsonl | session id | cwd] [--all]` aligns a Pi session with `bindings.jsonl` and `$GEMINI_HOME/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` in local time, flagging context jumps, duplicate replays, harness checkpoints, and backend errors.
 
@@ -117,7 +115,7 @@ On macOS, `agy` stores OAuth credentials in the login Keychain under service `ge
 /antigravity-acp plan <task>
 ```
 
-Permission mode is saved in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (where `PI_CODING_AGENT_DIR` defaults to `~/.pi/agent`). ACP session bindings are stored beside it in `sessions.json`, and the auto-patched `agy` binary + `patch-state.json` live under `runtime/`.
+Permission mode is saved in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (where `PI_CODING_AGENT_DIR` defaults to `~/.pi/agent`), and ACP session bindings are stored beside it in `sessions.json`.
 
 On first use of a custom `PI_CODING_AGENT_DIR` without a config, an existing config from `~/.pi/agent/antigravity-acp-provider/config.json` is copied once (existing configs are never overwritten, and sessions are not copied). **Custom Pi profiles do not isolate Antigravity OAuth credentials or `$GEMINI_HOME/antigravity-cli`.**
 
@@ -132,15 +130,12 @@ On first use of a custom `PI_CODING_AGENT_DIR` without a config, an existing con
 | Variable | Purpose |
 | --- | --- |
 | `AGY_ACP_BIN` | Explicit path to the `agy` executable |
-| `PI_ANTIGRAVITY_PATCH_AGY` | Set to `0`/`false`/`no`/`off` to disable automatic 544K binary patching |
 | `PI_ANTIGRAVITY_ACP_PROXY` | Override HTTP/HTTPS proxy URL for the ACP child process |
 | `PI_ANTIGRAVITY_ACP_OAUTH_MODE` | Force `manual` or `browser` OAuth flow |
-| `PI_ANTIGRAVITY_MODEL_CATALOG_TTL_MS` | Override cached model catalog TTL (default 6 hours) |
-| `PI_ANTIGRAVITY_CCPA_RELAY` | Set to `0`/`false` to disable the local CCPA relay |
-| `PI_ANTIGRAVITY_CCPA_HTTP2` | Set to `0`/`false` to force HTTP/1.1 in the CCPA relay |
+| `PI_ANTIGRAVITY_MODEL_CATALOG_TTL_MS` | Override cached model catalog TTL (default `0`, disables periodic auto-refresh) |
 | `GEMINI_API_KEY` | Authenticate with a Gemini API key |
 | `GEMINI_HOME` | Relocate Antigravity CLI data directory (default `~/.gemini`) |
-| `PI_CODING_AGENT_DIR` | Relocate Pi agent config, sessions, logs, and patched runtime cache |
+| `PI_CODING_AGENT_DIR` | Relocate Pi agent config, sessions, and logs |
 | `NODE` | Explicit Node.js executable for launching the ACP supervisor |
 | `SSL_CERT_FILE` | Explicit CA bundle path for TLS verification |
 
@@ -170,7 +165,7 @@ CI (`workflow_dispatch`) checks Node 22.19.0 and 24 with typechecking, unit test
 
 Prompts are bounded by inactivity rather than total duration: streaming progress resets a 10-minute idle window, while an outstanding native tool, parked Pi tool, or permission request gets a finite 60-minute no-progress window. Cancellation sends `session/cancel`, resolves parked requests, and terminates unresponsive processes after a 1.5-second grace period. Interactive permission requests keep a 2-minute limit.
 
-After 90 seconds without ACP updates, Pi warns and grants another 90 seconds for idle prompts before aborting, reporting the latest recognized inference error observed in this prompt's server/relay stderr (e.g. HTTP 503 capacity unavailable, HTTP 500, EOF) without echoing raw response bodies.
+Idle prompts abort after 5 minutes (300s) without ACP updates, reporting the latest recognized inference error observed in this prompt's server stderr (e.g. HTTP 503 capacity unavailable, HTTP 500, EOF) without echoing raw response bodies.
 
 ## Security boundary
 

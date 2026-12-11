@@ -50,7 +50,7 @@ describe("prompt context", () => {
 		expect(result.prompt[0]).toMatchObject({
 			type: "resource",
 			resource: {
-				text: expect.stringContaining("# Pi session instructions\n\nFollow project rules\n\n---\n\n# Prior conversation"),
+				text: expect.stringContaining("# Session instructions\n\nFollow project rules\n\n---\n\n# Prior conversation"),
 			},
 		});
 		const serialized = JSON.stringify(result.prompt);
@@ -84,7 +84,7 @@ describe("prompt context", () => {
 		expect(result.prompt[0]).toMatchObject({
 			type: "resource",
 			resource: {
-				text: expect.stringContaining("# Pi session instructions\n\nBase instructions\n\nAdditional instructions\n\nMore instructions\n\nCurrent project rules\n\nStyle rules"),
+				text: expect.stringContaining("# Session instructions\n\nBase instructions\n\nAdditional instructions\n\nMore instructions\n\nCurrent project rules\n\nStyle rules"),
 			},
 		});
 		const serialized = JSON.stringify(result.prompt);
@@ -105,7 +105,7 @@ describe("prompt context", () => {
 		const result = buildPromptParts(context, true);
 		expect(result.warmupPrompts[0]?.[0]).toMatchObject({
 			type: "resource",
-			resource: { text: expect.stringContaining(`# Pi session instructions\n\n${instructions}\n\n---`) },
+			resource: { text: expect.stringContaining(`# Session instructions\n\n${instructions}\n\n---`) },
 		});
 		const serialized = JSON.stringify([result.warmupPrompts, result.prompt]);
 		expect(serialized).toContain("[truncated older context]");
@@ -206,17 +206,20 @@ describe("prompt context", () => {
 		]);
 	});
 
-	it("maps core file and shell instructions to native Antigravity tools and strips docs/tools", () => {
+	it("maps core file and shell instructions to native Antigravity tools, strips Pi harness text, and uses mcp_ prefix", () => {
 		const rawInstructions =
+			"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files.\n\n" +
 			"<tools>\n- read: Read file contents\n- bash: Execute commands\n</tools>\n\n" +
 			"<docs>\nPi documentation to strip\n</docs>\n\n" +
 			"<rules>\n" +
 			"- Use bash for file operations like ls, rg, find\n" +
 			"- Use read to examine files instead of cat or sed.\n" +
+			"- You can inspect PI_* environment variables for current model and session details.\n" +
 			"- Use edit for targeted changes.\n" +
 			"- Each edits[].oldText must exactly and uniquely match the original file.\n" +
 			"- Use write only for new files or complete rewrites.\n" +
 			"- Use codemode to batch tool calls.\n" +
+			"- Use generate_image for illustrations.\n" +
 			"</rules>\n\n" +
 			"<skills>\nUse the read tool to load a skill's file when the task matches its description.\n" +
 			"When a skill file references a relative path, resolve it against the skill directory.\n" +
@@ -225,7 +228,12 @@ describe("prompt context", () => {
 			systemPrompt: rawInstructions,
 			messages: [{ role: "user", content: "hello", timestamp: 1 }],
 		});
-		const text = (buildPromptParts(context, true).prompt[0] as { resource: { text: string } }).resource.text;
+		const block = buildPromptParts(context, true).prompt[0] as { resource: { uri: string; text: string } };
+		const text = block.resource.text;
+		expect(block.resource.uri).toMatch(/^urn:acp:context\//u);
+		expect(text).not.toContain("running inside pi, a coding agent harness");
+		expect(text).toContain("You are a coding assistant. Help users inspect files.");
+		expect(text).not.toContain("PI_* environment variables");
 		expect(text).not.toContain("<docs>");
 		expect(text).not.toContain("Pi documentation to strip");
 		expect(text).not.toContain("<tools>");
@@ -234,7 +242,8 @@ describe("prompt context", () => {
 		expect(text).toContain(NATIVE_READ_EXAMINE_RULE);
 		expect(text).toContain("- Use edit_file for targeted changes.");
 		expect(text).toContain("- Use write_file only for new files or complete rewrites.");
-		expect(text).toContain("- Use pi_codemode to batch tool calls.");
+		expect(text).toContain("- Use mcp_codemode to batch tool calls.");
+		expect(text).toContain("- Use mcp_generate_image for illustrations.");
 		expect(text).not.toContain("edits[].oldText");
 		expect(text).toContain("Use read_file to load a skill's file when the task matches its description.");
 		expect(text).toContain("Do not use Antigravity's native skill loader for these files.");
@@ -243,7 +252,9 @@ describe("prompt context", () => {
 		for (const rule of ANTIGRAVITY_TOOL_EFFICIENCY_RULES) {
 			expect(text).toContain(rule);
 		}
-		expect(text).toContain("`run_command` always starts in the initial session directory even after `pi_switch_workspace` updates `<cwd>`");
+		expect(text).toContain("`run_command` always starts in the initial session directory even after `mcp_switch_workspace` updates `<cwd>`");
+		expect(text).not.toContain("pi_switch_workspace");
+		expect(text).not.toContain("pi_codemode");
 		expect(text).not.toContain("Prefer fast-path run_command allowlist commands");
 	});
 });

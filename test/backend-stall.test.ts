@@ -5,7 +5,7 @@ import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AntigravityRuntime } from "../src/runtime.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
-const capacity = "Antigravity CCPA relay: transient HTTP 503 (No capacity available) on POST /v1internal:streamGenerateContent?alt=sse (attempt 2/5); retrying in 2000ms\n";
+const capacity = "I1020 15:07:17.529816 6193999872 local_connection.py:551] harness stderr: received model response error: UNAVAILABLE (code 503): No capacity available (attempt 2/5)\n";
 const model: Model<"antigravity-acp"> = {
 	id: "gemini-test", name: "Test", api: "antigravity-acp", provider: "antigravity-acp", baseUrl: "",
 	reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -15,8 +15,8 @@ const model: Model<"antigravity-acp"> = {
 describe("backend stall timeouts", () => {
 	it.each([
 		[capacity, "HTTP 503: model capacity unavailable on the server (attempt 2/5)"],
-		[capacity.replace("HTTP 503 (No capacity available)", "HTTP 500"), "HTTP 500: internal server error"],
-		[capacity.replace("HTTP 503 (No capacity available)", "network error (socket hang up)"), "connection closed/reset before a complete response (EOF)"],
+		[capacity.replace("UNAVAILABLE (code 503): No capacity available", "Error 500"), "HTTP 500: internal server error"],
+		[capacity.replace("UNAVAILABLE (code 503): No capacity available", "Post https://example.invalid: socket hang up"), "connection closed/reset before a complete response (EOF)"],
 		["", "No upstream error has been reported; the cause of the delay is unknown."],
 	])("reports the observed cause in terminal timeout without injecting assistant text (%s)", async (stderr, expected) => {
 		const runtime = new AntigravityRuntime((options) => {
