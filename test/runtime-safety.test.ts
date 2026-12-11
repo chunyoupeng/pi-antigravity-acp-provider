@@ -571,6 +571,22 @@ describe("idle connection cleanup", () => {
 		expect(echoed.sessionId).toBe(store.get("dream-session")?.acpSessionId);
 	});
 
+	it("removes the saved session record when releaseIdleBinding is called with removeSaved: true", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-idle-release-drop-")); roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const { runtime, connections } = setup("default", "yolo", store);
+
+		expect((await turn(runtime, [user("hello")], "compacted-dream")).stopReason).toBe("stop");
+		expect(connections[0]?.process.alive).toBe(true);
+		expect(store.get("compacted-dream")).toBeDefined();
+
+		expect(
+			await runtime.releaseIdleBinding("compacted-dream", "post-dream compaction completed", { removeSaved: true }),
+		).toBe(true);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect(store.get("compacted-dream")).toBeUndefined();
+	});
+
 	it("auto-closes an idle persistent binding after idleCloseMs while keeping the saved session", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-idle-timeout-")); roots.push(root);
 		const store = new AcpSessionStore(path.join(root, "sessions.json"));

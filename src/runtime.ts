@@ -270,16 +270,28 @@ export class AntigravityRuntime {
 		}
 	}
 
-	/** Closes an idle persistent binding's ACP process while keeping its saved session record for future resume. */
-	async releaseIdleBinding(piSessionId: string, reason = "idle"): Promise<boolean> {
+	/** Closes an idle persistent binding's ACP process. Preserves the saved session
+	 * record for future resume unless `options.removeSaved` is true (e.g. after compaction). */
+	async releaseIdleBinding(
+		piSessionId: string,
+		reason = "idle",
+		options: { removeSaved?: boolean } = {},
+	): Promise<boolean> {
 		if (this.disposed || !piSessionId) return false;
+		const removeSaved = options.removeSaved ?? false;
 		const key = `sid:${piSessionId}`;
 		const pending = this.bindings.get(key);
-		if (!pending) return false;
+		if (!pending) {
+			if (removeSaved) this.sessionStore?.remove(piSessionId);
+			return false;
+		}
 		const binding = await pending.catch(() => undefined);
-		if (!binding || !this.resolvedBindings.has(binding)) return false;
+		if (!binding || !this.resolvedBindings.has(binding)) {
+			if (removeSaved) this.sessionStore?.remove(piSessionId);
+			return false;
+		}
 		if (binding.turnCompletion || binding.permission || binding.pendingTools.size > 0) return false;
-		await this.dropBinding(key, binding, reason, false);
+		await this.dropBinding(key, binding, reason, removeSaved);
 		return true;
 	}
 

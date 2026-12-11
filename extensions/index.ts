@@ -31,6 +31,7 @@ import { pruneAcpHistory } from "../src/acp/history-cleanup.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { runSetupWizard } from "../src/wizard.js";
 import { fetchUsage, formatUsage } from "../src/usage.js";
+import { registerPostDreamLifecycle } from "./post-dream.js";
 import { registerToolActivity } from "./tool-activity.js";
 
 // Pi may start several sessions in one process; prune once.
@@ -231,16 +232,7 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("agent_end", async (event, ctx) => {
-		const isDreamTurn = event.messages.some(
-			(message) => message.role === "custom" && (message as { customType?: unknown }).customType === "memory-dream",
-		);
-		if (!isDreamTurn) return;
-		const sessionId = ctx.sessionManager.getSessionId();
-		if (sessionId) {
-			await runtime.releaseIdleBinding(sessionId, "idle dream completed").catch(() => undefined);
-		}
-	});
+	registerPostDreamLifecycle(pi, runtime);
 
 	pi.on("session_shutdown", async () => {
 		await runtime.close();
