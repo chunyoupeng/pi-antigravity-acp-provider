@@ -6,7 +6,7 @@ This is a fork of [zacbemis/pi-antigravity-acp-provider](https://github.com/zacb
 
 - Launches unmodified native `agy acp` (`--agent acp-agent`) in single-process mode without binary patching or local HTTP/CCPA relaying, instead of downloading and maintaining a separate `agy_acp_server.par` runtime catalog.
 - Auto-provisions a minimal `acp-agent` custom agent under `$GEMINI_HOME/antigravity-cli/agents/acp-agent/agent.md` (`excludeDefaultComponents: true`, keeping the CCPA-required `<identity>` header and native `read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `generate_image` tools) while exposing non-core Pi and extension tools over an authenticated loopback MCP bridge (`local`, `mcp_*` prefix).
-- Spawns `agy acp` on demand when a turn runs (no idle background prewarm or spare connection pool), releases idle processes after 1 hour / dream completion / session switches, and preserves `sessions.json` for `session/resume`.
+- Spawns `agy acp` on demand. After 3 idle hours, the provider allows 5 seconds for Pi to start a memory dream before closing the idle process. If a dream starts, the provider releases the process after the dream and any compaction finish. Switching sessions also releases idle processes. Saved sessions remain available for resume unless compaction replaced their history.
 - Renders native tool activity with Pi's shell/file/diff renderers, pre-computing compact diffs on ingestion, caching row renders, showing full uncollapsed edit diffs, stripping `agy` command timestamps, and summarizing reads as `Read N lines`.
 - Prunes idle Antigravity CLI conversation history (`$GEMINI_HOME/antigravity-cli/{conversations,brain}/`) that no saved Pi session references.
 
@@ -163,9 +163,11 @@ CI (`workflow_dispatch`) checks Node 22.19.0 and 24 with typechecking, unit test
 
 ### Turn progress and recovery
 
-Prompts are bounded by inactivity rather than total duration: streaming progress resets a 10-minute idle window, while an outstanding native tool, parked Pi tool, or permission request gets a finite 60-minute no-progress window. Cancellation sends `session/cancel`, resolves parked requests, and terminates unresponsive processes after a 1.5-second grace period. Interactive permission requests keep a 2-minute limit.
+On a reused live process, 30 seconds without initial progress triggers one fresh retry if the turn has produced no output or tool/permission activity. New processes (including retries) get 60 seconds for initial progress. After streaming starts, 120 seconds of inactivity ends the prompt. Usage reports, empty text chunks and session metadata do not reset these deadlines.
 
-Idle prompts abort after 5 minutes (300s) without ACP updates, reporting the latest recognized inference error observed in this prompt's server stderr (e.g. HTTP 503 capacity unavailable, HTTP 500, EOF) without echoing raw response bodies.
+An outstanding native tool, parked Pi tool, or permission request gets a finite 60-minute no-progress window. Cancellation sends `session/cancel`, resolves parked requests, and terminates unresponsive processes after a 1.5-second grace period. Interactive permission requests keep a 2-minute limit.
+
+Interactive Pi displays a status during reconnection and context restoration, after 30 seconds waiting for initial output, or after 60 seconds without streaming or tool progress. Timeouts report the latest recognized inference error from this prompt's server stderr without echoing raw response bodies.
 
 ## Security boundary
 

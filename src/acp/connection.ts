@@ -18,7 +18,7 @@ import { boundedNdjsonStream } from "./bounded-stream.js";
 import { BackendDiagnostics, describeBackendSilence } from "./backend-diagnostics.js";
 import { abortError, AntigravityAcpError, redact } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
-import { PromptWatchdog } from "./prompt-watchdog.js";
+import { PromptWatchdog, type PromptWait } from "./prompt-watchdog.js";
 import {
 	decodeSessionState,
 	findSessionSelector,
@@ -36,6 +36,7 @@ const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
  */
 export const DEFAULT_SESSION_NEW_TIMEOUT_MS = 40_000;
 const SESSION_NEW_PHASE = "session/new";
+const FIRST_EVENT_STALL_ERRORS = new WeakSet<Error>();
 
 /** True for a session/new that exceeded its deadline (the connection has already been closed). */
 export function isSessionNewTimeout(error: unknown): boolean {
@@ -44,7 +45,18 @@ export function isSessionNewTimeout(error: unknown): boolean {
 		error.message.startsWith(`Antigravity ACP ${SESSION_NEW_PHASE} timed out`);
 }
 
+/** True for a prompt that timed out before any progress event arrived under a first-event deadline. */
+export function isPromptFirstEventTimeout(error: unknown): boolean {
+	return error instanceof Error && FIRST_EVENT_STALL_ERRORS.has(error);
+}
+
+export interface AntigravityPromptOptions {
+	/** Bound silence before the first progress event arrives (e.g. half-open socket on a reused process). */
+	firstEventTimeoutMs?: number;
+}
+
 export interface AntigravityConnectionHandlers {
+	onWait?: (phase: PromptWait | undefined) => void;
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
 	onPermission?: (request: RequestPermissionRequest) => Promise<RequestPermissionResponse>;
 }
@@ -61,7 +73,7 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	promptIdleTimeoutMs?: number;
 	/** No inbound progress while a tool/permission is outstanding (default 60 minutes). */
 	promptWorkIdleTimeoutMs?: number;
-	/** Abort an idle prompt after this much silence (default 300 seconds). */
+	/** Abort an idle prompt after this much silence (default 120 seconds). */
 	promptStallAbortMs?: number;
 	maxFrameBytes?: number;
 }
@@ -89,7 +101,7 @@ export class AntigravityAcpConnection {
 			Math.min(this.operationTimeoutMs, DEFAULT_SESSION_NEW_TIMEOUT_MS);
 		this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? 10 * 60_000;
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
-		this.promptStallAbortMs = options.promptStallAbortMs ?? 300_000;
+		this.promptStallAbortMs = options.promptStallAbortMs ?? 120_000;
 		// Validate before spawning a process, including programmatic timeout overrides.
 		new PromptWatchdog(
 			this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, () => undefined, this.promptStallAbortMs,
@@ -390,9 +402,9 @@ export class AntigravityAcpConnection {
 		);
 	}
 
-	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
+	async prompt(request: PromptRequest, signal?: AbortSignal, options?: AntigravityPromptOptions): Promise<PromptResponse> {
 		if (signal?.aborted) throw abortError();
-		const pending = this.withProgressWatchdog(request);
+		const pending = this.withProgressWatchdog(request, options?.firstEventTimeoutMs);
 		if (!signal) return pending;
 
 		return new Promise<PromptResponse>((resolve, reject) => {
@@ -502,7 +514,7 @@ export class AntigravityAcpConnection {
 		});
 	}
 
-	private async withProgressWatchdog(request: PromptRequest): Promise<PromptResponse> {
+	private async withProgressWatchdog(request: PromptRequest, firstEventTimeoutMs?: number): Promise<PromptResponse> {
 		if (this.watchdogs.has(request.sessionId)) {
 			throw new AntigravityAcpError("invalid_input", "An ACP prompt is already running for this session");
 		}
@@ -514,11 +526,15 @@ export class AntigravityAcpConnection {
 		let rejectStall!: (error: Error) => void;
 		const stalled = new Promise<never>((_resolve, reject) => { rejectStall = reject; });
 		const watchdog = new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, (busy, ms) => {
-			rejectStall(new AntigravityAcpError("timeout",
+			const error = new AntigravityAcpError("timeout",
 				`Antigravity ACP session/prompt timed out: no ${busy ? "tool/permission " : ""}progress for ${ms}ms; ` +
-				describeBackendSilence(diagnostics.error) + " Retry the turn later or switch models."));
+				describeBackendSilence(diagnostics.error) + " Retry the turn later or switch models.");
+			if (!busy && firstEventTimeoutMs !== undefined && !watchdog.hasReceivedProgress) {
+				FIRST_EVENT_STALL_ERRORS.add(error);
+			}
+			rejectStall(error);
 			void this.close().catch(() => undefined);
-		}, this.promptStallAbortMs);
+		}, this.promptStallAbortMs, undefined, firstEventTimeoutMs ?? 60_000, this.handlers.onWait);
 		this.watchdogs.set(request.sessionId, watchdog);
 		watchdog.arm();
 		try {

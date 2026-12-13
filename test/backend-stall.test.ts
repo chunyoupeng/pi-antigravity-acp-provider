@@ -1,7 +1,12 @@
 import type { Model } from "@earendil-works/pi-ai";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
+import { DecisionLog } from "../src/acp/decision-log.js";
+import { AcpSessionStore } from "../src/acp/session-store.js";
 import { AntigravityRuntime } from "../src/runtime.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
@@ -70,6 +75,188 @@ describe("backend stall timeouts", () => {
 			expect(connection.process.child.stderr.listenerCount("data")).toBe(listeners);
 		} finally {
 			await connection.close();
+		}
+	});
+
+	it("auto-respawns and retries once when a reused live ACP process stalls before its first progress event", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-reused-stall-"));
+		const logFile = path.join(root, "agent.jsonl");
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const decisionFile = path.join(root, "bindings.jsonl");
+		const connections: AntigravityAcpConnection[] = [];
+		const runtime = new AntigravityRuntime(
+			(options) => {
+				const connection = new AntigravityAcpConnection({
+					...options,
+					command: process.execPath,
+					args: [fakeAgent, "reused-hang-once"],
+					env: { ...process.env, FAKE_AGENT_LOG_FILE: logFile },
+					promptStallAbortMs: 5_000,
+				});
+				connections.push(connection);
+				return connection;
+			},
+			"yolo",
+			store,
+			undefined,
+			undefined,
+			new DecisionLog(decisionFile),
+			undefined,
+			undefined,
+			150,
+		);
+		try {
+			const first = await runtime.stream(
+				model,
+				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				{ sessionId: "reused-stall" },
+			).stream.result();
+			expect(first.stopReason).toBe("stop");
+			expect(connections).toHaveLength(1);
+			expect(store.get("reused-stall")).toBeDefined();
+
+			const status = vi.fn();
+			runtime.onPromptStatus = status;
+			const recovered = await runtime.stream(
+				model,
+				{ messages: [{ role: "user", content: "hello", timestamp: 1 }, first, { role: "user", content: "stale turn", timestamp: 2 }] },
+				{ sessionId: "reused-stall" },
+			).stream.result();
+			expect(recovered.stopReason).toBe("stop");
+			expect(status.mock.calls.slice(0, 3)).toEqual([
+				["reused-stall", "reconnecting"], ["reused-stall", "restoring"], ["reused-stall", undefined],
+			]);
+			expect(recovered.content).toEqual([{ type: "text", text: "Recovered after first-event stall" }]);
+			expect(connections).toHaveLength(2);
+			expect(connections[0]?.process.alive).toBe(false);
+			expect(store.get("reused-stall")).toBeDefined();
+			const decisions = fs.readFileSync(decisionFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+			expect(decisions.some((entry) => entry.event === "first_event_stall" && entry.retry === true)).toBe(true);
+		} finally {
+			await runtime.close();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not abort a reused process once streaming progress arrives before firstEventTimeoutMs", async () => {
+		const connections: AntigravityAcpConnection[] = [];
+		const runtime = new AntigravityRuntime(
+			(options) => {
+				const connection = new AntigravityAcpConnection({
+					...options,
+					command: process.execPath,
+					args: [fakeAgent],
+					env: { ...process.env, FAKE_PROGRESS_STEP_MS: "40" },
+					promptStallAbortMs: 5_000,
+				});
+				connections.push(connection);
+				return connection;
+			},
+			"yolo",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			120,
+		);
+		try {
+			const first = await runtime.stream(
+				model,
+				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				{ sessionId: "reused-progress" },
+			).stream.result();
+			expect(first.stopReason).toBe("stop");
+
+			// 8 chunks * 40ms = 320ms > 120ms firstEventTimeoutMs, but first chunk arrives at 40ms.
+			const second = await runtime.stream(
+				model,
+				{ messages: [{ role: "user", content: "hello", timestamp: 1 }, first, { role: "user", content: "stream progress", timestamp: 2 }] },
+				{ sessionId: "reused-progress" },
+			).stream.result();
+			expect(second.stopReason).toBe("stop");
+			expect(second.content).toEqual([{ type: "text", text: "........" }]);
+			expect(connections).toHaveLength(1);
+		} finally {
+			await runtime.close();
+		}
+	});
+
+	it.each(["poisoned turn", "hang"])("does not replay a turn after a completed native tool (%s)", async (content) => {
+		const connections: AntigravityAcpConnection[] = [];
+		const activity = vi.fn();
+		const runtime = new AntigravityRuntime((options) => {
+			const connection = new AntigravityAcpConnection({
+				...options, command: process.execPath, args: [fakeAgent, "native-tools"], promptStallAbortMs: 250,
+			});
+			connections.push(connection);
+			return connection;
+		}, "yolo", undefined, activity, undefined, undefined, undefined, undefined, 100);
+		try {
+			const options = { sessionId: "no-replay" };
+			const user = { role: "user" as const, content: "hello", timestamp: 1 };
+			const first = await runtime.stream(model, { messages: [user] }, options).stream.result();
+			expect(first.stopReason).toBe("stop");
+			activity.mockClear();
+			const failed = await runtime.stream(model, {
+				messages: [user, first, { role: "user", content, timestamp: 2 }],
+			}, options).stream.result();
+			expect(failed.stopReason).toBe("error");
+			expect(failed.errorMessage).toContain(content === "hang" ? "250ms" : "Internal error encountered.");
+			expect(activity).toHaveBeenCalledTimes(2);
+			expect(connections).toHaveLength(1);
+		} finally {
+			await runtime.close();
+		}
+	});
+
+	it("fails cleanly without looping when the fresh retry also stalls", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-reused-stall-persist-"));
+		const logFile = path.join(root, "agent.jsonl");
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const connections: AntigravityAcpConnection[] = [];
+		const runtime = new AntigravityRuntime(
+			(options) => {
+				const connection = new AntigravityAcpConnection({
+					...options,
+					command: process.execPath,
+					args: [fakeAgent, "reused-hang-always"],
+					env: { ...process.env, FAKE_AGENT_LOG_FILE: logFile },
+					promptStallAbortMs: 250,
+				});
+				connections.push(connection);
+				return connection;
+			},
+			"yolo",
+			store,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			120,
+		);
+		try {
+			const first = await runtime.stream(
+				model,
+				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				{ sessionId: "reused-stall-persist" },
+			).stream.result();
+			expect(first.stopReason).toBe("stop");
+
+			const failed = await runtime.stream(
+				model,
+				{ messages: [{ role: "user", content: "hello", timestamp: 1 }, first, { role: "user", content: "stale turn", timestamp: 2 }] },
+				{ sessionId: "reused-stall-persist" },
+			).stream.result();
+			expect(failed.stopReason).toBe("error");
+			expect(failed.errorMessage).toContain("timed out");
+			expect(connections).toHaveLength(2);
+			expect(store.get("reused-stall-persist")).toBeUndefined();
+		} finally {
+			await runtime.close();
+			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
 });

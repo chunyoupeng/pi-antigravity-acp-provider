@@ -587,6 +587,20 @@ describe("idle connection cleanup", () => {
 		expect(store.get("compacted-dream")).toBeUndefined();
 	});
 
+	it("keeps the process available for a dream at three hours, then closes it if still idle", async () => {
+		const { runtime, connections } = setup();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			expect((await turn(runtime, [user("hello")])).stopReason).toBe("stop");
+			await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+			expect(connections[0]?.process.alive).toBe(true);
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect((await runtime.snapshot()).bindings).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("auto-closes an idle persistent binding after idleCloseMs while keeping the saved session", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-idle-timeout-")); roots.push(root);
 		const store = new AcpSessionStore(path.join(root, "sessions.json"));

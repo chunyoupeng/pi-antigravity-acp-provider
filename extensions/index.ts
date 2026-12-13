@@ -217,6 +217,19 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("antigravity-acp", commandDefinition);
 
 	pi.on("session_start", async (event, ctx) => {
+		const messages = {
+			initial: "ACP 已等待首次响应 30 秒",
+			stream: "ACP 已有 60 秒无新输出，仍在等待响应",
+			work: "ACP 已等待工具或权限响应 60 秒",
+			reconnecting: "ACP 正在重新连接…",
+			restoring: "ACP 正在恢复上下文…",
+		};
+		let visible = false;
+		runtime.onPromptStatus = (sessionId, phase) => {
+			if (!ctx.hasUI || sessionId !== ctx.sessionManager.getSessionId() || (!phase && !visible)) return;
+			visible = phase !== undefined;
+			ctx.ui.setStatus("antigravity-acp", phase ? messages[phase] : undefined);
+		};
 		if (!historyPruned) {
 			historyPruned = true;
 			try {

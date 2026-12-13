@@ -340,6 +340,19 @@ for await (const line of rl) {
 				continue;
 			}
 		}
+		if (text.includes("stale turn")) {
+			const sessionNewCount = process.env.FAKE_AGENT_LOG_FILE
+				? fs.readFileSync(process.env.FAKE_AGENT_LOG_FILE, "utf8").split("\n").filter((l) => l.includes('"session/new"')).length
+				: 1;
+			if (scenario === "reused-hang-once" && sessionNewCount >= 2) {
+				reply(params.sessionId, id, "Recovered after first-event stall");
+				continue;
+			}
+			if (scenario === "reused-hang-once" || scenario === "reused-hang-always") {
+				hangingPromptId = id;
+				continue;
+			}
+		}
 		if (text.includes("poisoned turn")) {
 			const sessionNewCount = process.env.FAKE_AGENT_LOG_FILE
 				? fs.readFileSync(process.env.FAKE_AGENT_LOG_FILE, "utf8").split("\n").filter((l) => l.includes('"session/new"')).length

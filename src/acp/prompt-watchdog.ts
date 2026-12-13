@@ -1,13 +1,18 @@
 import type { SessionNotification } from "@agentclientprotocol/sdk";
 
+export type PromptWait = "initial" | "stream" | "work";
+
 /** Progress, not total turn duration, bounds a prompt. Outstanding work gets
  * a longer but still finite inactivity window; a lost tool update cannot hang forever. */
 export class PromptWatchdog {
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private stallAbortTimer: ReturnType<typeof setTimeout> | undefined;
+	private waitTimer: ReturnType<typeof setTimeout> | undefined;
+	private waiting = false;
 	private holds = 0;
 	private permissions = 0;
 	private readonly tools = new Set<string>();
+	private receivedProgress = false;
 	private disposed = false;
 	private fired = false;
 
@@ -17,6 +22,8 @@ export class PromptWatchdog {
 		private readonly onTimeout: (busy: boolean, timeoutMs: number) => void,
 		private readonly stallAbortMs?: number,
 		private readonly upstreamActive?: () => boolean,
+		private readonly firstEventTimeoutMs?: number,
+		private readonly onWait?: (phase: PromptWait | undefined) => void,
 	) {
 		for (const value of [idleMs, workIdleMs]) {
 			if (!Number.isFinite(value) || value <= 0 || value > 2_147_483_647) {
@@ -26,9 +33,21 @@ export class PromptWatchdog {
 		if (stallAbortMs !== undefined && (!Number.isFinite(stallAbortMs) || stallAbortMs <= 0 || stallAbortMs > 2_147_483_647)) {
 			throw new RangeError("Prompt stall abort must be a positive finite timer duration");
 		}
+		if (
+			firstEventTimeoutMs !== undefined &&
+			(!Number.isFinite(firstEventTimeoutMs) || firstEventTimeoutMs <= 0 || firstEventTimeoutMs > 2_147_483_647)
+		) {
+			throw new RangeError("Prompt first-event timeout must be a positive finite timer duration");
+		}
+	}
+
+	/** True once any model progress, tool call, or permission activity has arrived during this prompt. */
+	get hasReceivedProgress(): boolean {
+		return this.receivedProgress;
 	}
 
 	arm(): void {
+		this.clearWait();
 		if (this.timer) clearTimeout(this.timer);
 		if (this.stallAbortTimer) clearTimeout(this.stallAbortTimer);
 		this.timer = this.stallAbortTimer = undefined;
@@ -44,14 +63,30 @@ export class PromptWatchdog {
 		this.timer.unref?.();
 		// Outstanding tool/permission work can legitimately stay mute; only
 		// an idle backend gets aborted early when upstream inference is not active.
-		if (!busy && this.stallAbortMs !== undefined && this.stallAbortMs < duration) {
-			this.scheduleStallAbort(this.stallAbortMs, this.stallAbortMs);
+		const stallMs =
+			!this.receivedProgress && this.firstEventTimeoutMs !== undefined
+				? Math.min(this.firstEventTimeoutMs, this.stallAbortMs ?? Number.POSITIVE_INFINITY)
+				: this.stallAbortMs;
+		const phase = busy ? "work" : this.receivedProgress ? "stream" : "initial";
+		const warnMs = phase === "initial" ? 30_000 : 60_000;
+		if (this.onWait && warnMs < duration && (busy || stallMs === undefined || warnMs < stallMs)) {
+			this.waitTimer = setTimeout(() => {
+				this.waitTimer = undefined;
+				this.waiting = true;
+				this.onWait?.(phase);
+			}, warnMs);
+			this.waitTimer.unref?.();
+		}
+		if (!busy && stallMs !== undefined && stallMs < duration) {
+			this.scheduleStallAbort(stallMs, stallMs);
 		}
 	}
 
 	noteUpdate(notification: SessionNotification): void {
 		if (this.disposed || this.fired) return;
 		const update = notification.update;
+		if (!isProgressUpdate(update)) return;
+		this.markProgress();
 		if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
 			if (update.status === "completed" || update.status === "failed") this.tools.delete(update.toolCallId);
 			else if (update.sessionUpdate === "tool_call" || update.status === "pending" || update.status === "in_progress") {
@@ -71,11 +106,19 @@ export class PromptWatchdog {
 
 	dispose(): void {
 		this.disposed = true;
+		this.clearWait();
 		if (this.timer) clearTimeout(this.timer);
 		if (this.stallAbortTimer) clearTimeout(this.stallAbortTimer);
 		this.timer = this.stallAbortTimer = undefined;
 		this.tools.clear();
 		this.holds = this.permissions = 0;
+	}
+
+	private clearWait(): void {
+		if (this.waitTimer) clearTimeout(this.waitTimer);
+		this.waitTimer = undefined;
+		if (this.waiting) this.onWait?.(undefined);
+		this.waiting = false;
 	}
 
 	private scheduleStallAbort(silentMs: number, stepMs: number): void {
@@ -94,8 +137,15 @@ export class PromptWatchdog {
 		this.stallAbortTimer.unref?.();
 	}
 
+	private markProgress(): void {
+		// A retried prompt may already be showing a context restoration notice.
+		if (!this.receivedProgress && !this.waiting) this.onWait?.(undefined);
+		this.receivedProgress = true;
+	}
+
 	private acquire(kind: "holds" | "permissions"): () => void {
 		if (this.disposed || this.fired) return () => undefined;
+		this.markProgress();
 		this[kind] += 1;
 		this.arm();
 		let released = false;
@@ -105,5 +155,21 @@ export class PromptWatchdog {
 			this[kind] -= 1;
 			this.arm();
 		};
+	}
+}
+
+function isProgressUpdate(update: SessionNotification["update"]): boolean {
+	switch (update.sessionUpdate) {
+		case "agent_message_chunk":
+		case "agent_thought_chunk":
+			return update.content.type !== "text" || update.content.text.length > 0;
+		case "plan":
+			return update.entries.length > 0;
+		case "tool_call":
+		case "tool_call_update":
+			return true;
+		default:
+			// Usage and session metadata still reach Pi, but cannot keep a dead prompt alive.
+			return false;
 	}
 }

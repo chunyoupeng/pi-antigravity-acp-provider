@@ -31,6 +31,7 @@ import {
 } from "./acp/antigravity.js";
 import {
 	AntigravityAcpConnection,
+	isPromptFirstEventTimeout,
 	isSessionNewTimeout,
 	type AntigravityConnectionOptions,
 } from "./acp/connection.js";
@@ -65,10 +66,17 @@ import { isNativeToolMirrorMessage } from "./stream/native-tool-mirror.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { contextUsage, usageFromPrompt, withContextUsage } from "./stream/usage.js";
 import { RuntimeMetrics } from "./status.js";
+import type { PromptWait } from "./acp/prompt-watchdog.js";
 
-/** Idle duration after which a persistent binding releases its ACP process while keeping sessions.json for resume.
- * Active sessions normally dream around 55–58 min and close immediately afterward; this 1-hour cap cleans up clean sessions too. */
-export const DEFAULT_IDLE_CLOSE_MS = 60 * 60_000;
+/** Release idle processes while keeping sessions.json for resume. */
+export const DEFAULT_IDLE_CLOSE_MS = 3 * 60 * 60_000;
+// Pi arms its three-hour dream timer after the provider finishes the turn.
+// Allow time for local memory reads before the dream reuses this binding.
+const DREAM_DISPATCH_GRACE_MS = 5_000;
+/** Max silence before the first progress event on a reused live ACP process.
+ * Without a keep-alive relay, proxies/NATs can half-close an idle upstream socket;
+ * exceeding this deadline with zero events respawns a fresh process and retries once. */
+export const DEFAULT_REUSED_FIRST_EVENT_TIMEOUT_MS = 30_000;
 const PERMISSION_TIMEOUT_MS = 120_000;
 const TOOL_BATCH_MS = 100;
 /** Antigravity abandons an MCP call after 3 minutes and the model reads that
@@ -126,6 +134,7 @@ interface Binding {
 	toolFingerprint: string;
 	omittedTools: ToolOmission[];
 	toolTracker: AcpToolTracker;
+	turnHadTool: boolean;
 	updateQueue: Promise<void>;
 	turnCompletion: Promise<void> | undefined;
 	abortRequested: boolean;
@@ -149,6 +158,8 @@ interface Binding {
 	latestContext: Context | undefined;
 	/** Auto-closes the idle ACP process while preserving sessions.json for resume. */
 	idleTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Completed turns on this live ACP process (used to detect reused sockets that may have gone half-open). */
+	completedTurns: number;
 }
 
 export interface PermissionView {
@@ -196,6 +207,7 @@ export interface RuntimeSnapshot {
 export type AntigravityConnectionFactory = (options: AntigravityConnectionOptions) => AntigravityAcpConnection;
 
 export class AntigravityRuntime {
+	onPromptStatus?: (sessionId: string, phase: PromptWait | "reconnecting" | "restoring" | undefined) => void;
 	private readonly bindings = new Map<string, Promise<Binding>>();
 	private readonly resolvedBindings = new Set<Binding>();
 	private disposed = false;
@@ -222,7 +234,9 @@ export class AntigravityRuntime {
 		/** Which agy custom agent every spawned process runs; narrow its native tools to keep the model off shell/writes. */
 		private readonly agent?: AgyCliAgent,
 		/** Automatically close idle persistent bindings after this many ms (0 disables). */
-		private readonly idleCloseMs = DEFAULT_IDLE_CLOSE_MS,
+		private readonly idleCloseMs = DEFAULT_IDLE_CLOSE_MS + DREAM_DISPATCH_GRACE_MS,
+		/** Max silence before the first event on a reused ACP process before auto-respawn retry (0 disables). */
+		private readonly reusedFirstEventTimeoutMs = DEFAULT_REUSED_FIRST_EVENT_TIMEOUT_MS,
 	) {
 		this.connectionFactory = connectionFactory ?? ((options) => new AntigravityAcpConnection(options));
 		this.ensureAgent = connectionFactory === undefined;
@@ -739,20 +753,120 @@ export class AntigravityRuntime {
 				if (options.signal.aborted) onTurnAbort();
 			}
 			binding.toolTracker.clear();
+			binding.turnHadTool = false;
 			binding.lateResults = [];
 			binding.updateQueue = Promise.resolve();
 			// The saved record describes the session only between prompts. A turn that
 			// dies midway leaves steps in Antigravity that Pi's history repeats, so the
 			// next binding must start fresh rather than resume and replay it.
 			if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
-			let retriedExecutionError = false;
-			let response = await this.sendBatchedPrompt(
-				binding,
-				parts,
-				{ fresh, from: fresh ? 0 : unseenStart, to: context.messages.length },
-				options.signal,
-			);
+			const firstEventTimeoutMs =
+				!fresh && binding.completedTurns > 0 && this.reusedFirstEventTimeoutMs > 0
+					? this.reusedFirstEventTimeoutMs
+					: undefined;
+			let retriedFresh = false;
+			const canRetry = (activeWriter: PiEventWriter) =>
+				!retriedFresh && !binding.turnHadTool && binding.pendingTools.size === 0 && !binding.permission &&
+				activeWriter.message.content.length === 0 && !activeWriter.finished &&
+				!binding.abortRequested && !options.signal?.aborted;
+			let pendingPrompt: () => Promise<PromptResponse> = () =>
+				this.sendBatchedPrompt(
+					binding,
+					parts,
+					{
+						fresh,
+						from: fresh ? 0 : unseenStart,
+						to: context.messages.length,
+						...(firstEventTimeoutMs !== undefined ? { firstEventTimeoutMs } : {}),
+					},
+					options.signal,
+				);
+			const restartFreshForRetry = async (
+				activeWriter: PiEventWriter,
+				retryContext: Context,
+				dropReason: string,
+			): Promise<void> => {
+				if (onTurnAbort) {
+					options.signal?.removeEventListener("abort", onTurnAbort);
+					onTurnAbort = undefined;
+				}
+				if (binding.piSessionId) this.onPromptStatus?.(binding.piSessionId, "reconnecting");
+				const sharedTurnCompletion: Promise<void> | undefined = binding.turnCompletion;
+				await this.dropBinding(key, binding, dropReason, true);
+				retriedFresh = true;
+				binding = await this.getBinding(key, model, acpModelId, options.apiKey, activeWriter, tools, options.signal, options.sessionId);
+				if (binding.modelId !== acpModelId) {
+					try {
+						await binding.connection.setModel(
+							binding.session.sessionId,
+							acpModelId,
+							options.signal,
+							resolveAcpThinking(model, acpModelId),
+						);
+						binding.modelId = acpModelId;
+					} catch (error) {
+						await this.invalidateBinding(binding, "model selection failed on retry");
+						throw error;
+					}
+				}
+				binding.turnOutputOffset = 0;
+				if (binding.piSessionId) this.onPromptStatus?.(binding.piSessionId, "restoring");
+				activeWriter.resetOutputTracking();
+				attachWriter(binding, activeWriter);
+				parts = adaptPromptToCapabilities(
+					buildPromptParts(retryContext, true, 0),
+					binding.initialize,
+				);
+				await this.modeChanges;
+				this.assertEpoch(epoch);
+				if (
+					binding.mode !== this.permissionMode ||
+					this.confirmedMode(binding) !== binding.wireMode ||
+					!binding.connection.process.alive
+				) {
+					await this.invalidateBinding(binding, "permission mode changed or process exited before prompting");
+					throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
+				}
+				binding.instructionsFingerprint = instructionFingerprint(retryContext);
+				binding.needsReconstruction = false;
+				binding.pendingContextCount = retryContext.messages.length;
+				binding.pendingContextFingerprint = messagesFingerprint(retryContext.messages);
+				binding.latestContext = retryContext;
+				binding.pendingErrorChunk = undefined;
+				binding.turnCompletion = sharedTurnCompletion;
+				if (options.signal) {
+					const promptBinding = binding;
+					onTurnAbort = () => abortTurn(promptBinding);
+					options.signal.addEventListener("abort", onTurnAbort, { once: true });
+					if (options.signal.aborted) onTurnAbort();
+				}
+				binding.toolTracker.clear();
+				binding.lateResults = [];
+				binding.updateQueue = Promise.resolve();
+				if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
+				pendingPrompt = () =>
+					this.sendBatchedPrompt(
+						binding,
+						parts,
+						{ fresh: true, from: 0, to: retryContext.messages.length, retry: true },
+						options.signal,
+					);
+			};
+			let response: PromptResponse;
 			for (;;) {
+				try {
+					response = await pendingPrompt();
+				} catch (error) {
+					await binding.updateQueue;
+					if (!isPromptFirstEventTimeout(error)) throw error;
+					const activeWriter = binding.writer ?? writer;
+					const retryContext: Context = binding.latestContext ?? context;
+					const retry = canRetry(activeWriter);
+					this.decide(binding, "first_event_stall", { error: errorMessage(error), retry });
+					if (!retry) throw error;
+					await restartFreshForRetry(activeWriter, retryContext, "reused session stalled before first event");
+					continue;
+				}
 				// ACP dispatches notifications independently of the prompt response.
 				// Drain ordered async observers before closing the Pi content stream.
 				// Nothing below awaits, so a continuation cannot queue work unseen.
@@ -763,92 +877,33 @@ export class AntigravityRuntime {
 					binding.pendingErrorChunk = undefined;
 					const activeWriter = binding.writer ?? writer;
 					const retryContext: Context = binding.latestContext ?? context;
-					const canRetry =
-						!retriedExecutionError &&
-						activeWriter.message.content.length === 0 &&
-						!activeWriter.finished &&
-						!binding.abortRequested &&
-						!options.signal?.aborted;
-					this.decide(binding, "execution_error", { error: executionError, retry: canRetry });
-					if (onTurnAbort) {
-						options.signal?.removeEventListener("abort", onTurnAbort);
-						onTurnAbort = undefined;
-					}
-					const sharedTurnCompletion: Promise<void> | undefined = binding.turnCompletion;
-					await this.dropBinding(key, binding, "agent execution error", true);
-					if (!canRetry) {
+					const retry = canRetry(activeWriter);
+					this.decide(binding, "execution_error", { error: executionError, retry });
+					if (!retry) {
+						if (onTurnAbort) {
+							options.signal?.removeEventListener("abort", onTurnAbort);
+							onTurnAbort = undefined;
+						}
+						await this.dropBinding(key, binding, "agent execution error", true);
 						binding.writer = activeWriter;
 						throw new AntigravityAcpError("protocol", executionError);
 					}
-					retriedExecutionError = true;
-					binding = await this.getBinding(key, model, acpModelId, options.apiKey, activeWriter, tools, options.signal, options.sessionId);
-					if (binding.modelId !== acpModelId) {
-						try {
-							await binding.connection.setModel(
-								binding.session.sessionId,
-								acpModelId,
-								options.signal,
-								resolveAcpThinking(model, acpModelId),
-							);
-							binding.modelId = acpModelId;
-						} catch (error) {
-							await this.invalidateBinding(binding, "model selection failed on retry");
-							throw error;
-						}
-					}
-					binding.turnOutputOffset = 0;
-					activeWriter.resetOutputTracking();
-					attachWriter(binding, activeWriter);
-					parts = adaptPromptToCapabilities(
-						buildPromptParts(retryContext, true, 0),
-						binding.initialize,
-					);
-					await this.modeChanges;
-					this.assertEpoch(epoch);
-					if (
-						binding.mode !== this.permissionMode ||
-						this.confirmedMode(binding) !== binding.wireMode ||
-						!binding.connection.process.alive
-					) {
-						await this.invalidateBinding(binding, "permission mode changed or process exited before prompting");
-						throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
-					}
-					binding.instructionsFingerprint = instructionFingerprint(retryContext);
-					binding.needsReconstruction = false;
-					binding.pendingContextCount = retryContext.messages.length;
-					binding.pendingContextFingerprint = messagesFingerprint(retryContext.messages);
-					binding.latestContext = retryContext;
-					binding.pendingErrorChunk = undefined;
-					binding.turnCompletion = sharedTurnCompletion;
-					if (options.signal) {
-						const promptBinding = binding;
-						onTurnAbort = () => abortTurn(promptBinding);
-						options.signal.addEventListener("abort", onTurnAbort, { once: true });
-						if (options.signal.aborted) onTurnAbort();
-					}
-					binding.toolTracker.clear();
-					binding.lateResults = [];
-					binding.updateQueue = Promise.resolve();
-					if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
-					response = await this.sendBatchedPrompt(
-						binding,
-						parts,
-						{ fresh: true, from: 0, to: retryContext.messages.length, retry: true },
-						options.signal,
-					);
+					await restartFreshForRetry(activeWriter, retryContext, "agent execution error");
 					continue;
 				}
 				if (response.stopReason !== "end_turn" || binding.abortRequested || binding.lateResults.length === 0) break;
 				this.metrics.record(response, usageFromPrompt(response));
 				this.decide(binding, "prompt", { lateResults: binding.lateResults.length });
 				binding.turnOutputOffset = 0;
-				response = await binding.connection.prompt(
-					{
-						sessionId: binding.session.sessionId,
-						prompt: followUpPrompt(binding.lateResults.splice(0)),
-					},
-					options.signal,
-				);
+				const followUp = followUpPrompt(binding.lateResults.splice(0));
+				pendingPrompt = () =>
+					binding.connection.prompt(
+						{
+							sessionId: binding.session.sessionId,
+							prompt: followUp,
+						},
+						options.signal,
+					);
 			}
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 			const activeWriter = binding.writer ?? writer;
@@ -866,6 +921,7 @@ export class AntigravityRuntime {
 			);
 			this.metrics.record(response, reported);
 			activeWriter.message.rawStopReason = response.stopReason;
+			binding.completedTurns += 1;
 			binding.messageCount = binding.pendingContextCount || parts.messageCount;
 			binding.historyFingerprint = binding.pendingContextFingerprint;
 			binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
@@ -885,12 +941,15 @@ export class AntigravityRuntime {
 			binding.writer?.fail(error, isAbort(error));
 			if (isAbort(error) || binding.abortRequested) abortTurn(binding);
 			this.decide(binding, "end", { error: errorMessage(error), aborted: isAbort(error) || binding.abortRequested });
-			if (!binding.connection.process.alive) await this.dropBinding(key, binding, "process exited");
+			if (this.resolvedBindings.has(binding) && !binding.connection.process.alive) {
+				await this.dropBinding(key, binding, "process exited");
+			}
 			throw error;
 		} finally {
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 			// Antigravity abandons an MCP call after 3 minutes and may end the turn.
 			// A result Pi returns later then goes out as a new prompt.
+			if (persistent && options.sessionId) this.onPromptStatus?.(options.sessionId, undefined);
 			if (completeTurn) cancelPiTools(binding, "Antigravity turn ended before Pi returned the tool result");
 			completeTurn?.();
 			binding.turnCompletion = undefined;
@@ -911,7 +970,7 @@ export class AntigravityRuntime {
 	private async sendBatchedPrompt(
 		binding: Binding,
 		parts: PromptParts,
-		meta: { fresh: boolean; from: number; to: number; retry?: boolean },
+		meta: { fresh: boolean; from: number; to: number; retry?: boolean; firstEventTimeoutMs?: number },
 		signal: AbortSignal | undefined,
 	): Promise<PromptResponse> {
 		const total = parts.warmupPrompts.length + 1;
@@ -954,6 +1013,7 @@ export class AntigravityRuntime {
 		return binding.connection.prompt(
 			{ sessionId: binding.session.sessionId, prompt: parts.prompt },
 			signal,
+			meta.firstEventTimeoutMs !== undefined ? { firstEventTimeoutMs: meta.firstEventTimeoutMs } : undefined,
 		);
 	}
 
@@ -1069,6 +1129,9 @@ export class AntigravityRuntime {
 		let bridge: PiMcpBridge | undefined;
 		const epoch = this.bindingEpoch;
 		const handlers: NonNullable<AntigravityConnectionOptions["handlers"]> = {
+			onWait: (phase) => {
+				if (binding?.piSessionId) this.onPromptStatus?.(binding.piSessionId, phase);
+			},
 			onUpdate: (notification) => this.consumeUpdate(binding, notification),
 			onPermission: async (request) => {
 				await binding?.updateQueue;
@@ -1169,6 +1232,7 @@ export class AntigravityRuntime {
 				toolFingerprint: piToolFingerprint(tools),
 				omittedTools,
 				toolTracker: new AcpToolTracker(),
+				turnHadTool: false,
 				updateQueue: Promise.resolve(),
 				turnCompletion: undefined,
 				abortRequested: false,
@@ -1184,6 +1248,7 @@ export class AntigravityRuntime {
 				pendingErrorChunk: undefined,
 				latestContext: undefined,
 				idleTimer: undefined,
+				completedTurns: 0,
 			};
 			binding = createdBinding;
 			this.decide(createdBinding, "bind", {
@@ -1250,6 +1315,7 @@ export class AntigravityRuntime {
 		return new Promise<CallToolResult>((resolve) => {
 			let release: (() => void) | undefined;
 			try {
+				binding.turnHadTool = true;
 				release = binding.connection.holdPromptWatchdog(binding.session.sessionId);
 				const held = release;
 				const handoff = setTimeout(() => abandon(handoffResult()), this.toolHandoffMs);
@@ -1296,6 +1362,7 @@ export class AntigravityRuntime {
 		if (!binding?.writer || binding.writer.finished || binding.replayingContext || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
+		binding.turnHadTool = true;
 		// Pi runs bridged tools under its own policy; an Antigravity prompt
 		// would ask twice for one call.
 		const allowOnce = request.options.find((option) => option.kind === "allow_once");
@@ -1401,6 +1468,7 @@ export class AntigravityRuntime {
 						writer.message.responseModel = modelId;
 					}
 				} else if (activity.type === "tool") {
+					binding.turnHadTool = true;
 					const toolCall = binding.toolTracker.apply(activity.update);
 					if (!replayingContext) writer.endBlock();
 					if (replayingContext || binding.bridge?.reports(toolCall.title, toolCall._meta)) continue;
