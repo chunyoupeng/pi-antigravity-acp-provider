@@ -12,6 +12,7 @@ import { AntigravityRuntime, isSyntheticExecutionErrorChunk, PERMISSION_TOOL_NAM
 import type { PermissionMode } from "../src/config.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
 import { MAX_PROMPT_BYTES } from "../src/stream/context.js";
+import { NATIVE_TOOL_MIRROR_HEADER } from "../src/stream/native-tool-mirror.js";
 import { piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
@@ -104,6 +105,38 @@ describe("permission policy and lifecycle", () => {
 		expect(await discovery).toBeInstanceOf(Error);
 		expect(connections[0]?.process.alive).toBe(false);
 		expect(entries().some((entry) => entry.method === "session/new")).toBe(false);
+	});
+});
+
+describe("extension steering during ACP continuations", () => {
+	it.each(["bridge", "permission"])("sends custom messages once after the %s prompt finishes", async (request) => {
+		const { runtime, entries } = setup();
+		const options = { sessionId: "custom-steer", apiKey: "test-key" };
+		const context = normalizeContext({ tools, messages: [user(request)] });
+		const first = await drain(runtime.stream(model, context, options));
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("missing tool call");
+		const background = { role: "user" as const, content: [{ type: "text" as const, text: "background finished" }], timestamp: 4 };
+		const worker = { role: "user" as const, content: "worker finished", timestamp: 5 };
+		runtime.deferSteering("other-session", background);
+		runtime.deferSteering(options.sessionId, background);
+		runtime.deferSteering(options.sessionId, worker);
+		const messages: Context["messages"] = [...context.messages, first,
+			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "finished" }],
+				isError: false, timestamp: 2, ...(request === "permission" ? {
+					details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "reject-once", cancelled: false },
+				} : {}) },
+			user(`${NATIVE_TOOL_MIRROR_HEADER}\nread file`, 3),
+			user("log only", 3), background, worker,
+		];
+		const reply = await drain(runtime.stream(model, { messages }, options));
+		expect(reply.stopReason).toBe("stop");
+		await drain(runtime.stream(model, { messages: [...messages, reply, user("next", 6)] }, options));
+		expect(entries().filter((entry) => entry.method === "session/prompt").slice(1).map((entry) => entry.prompt)).toEqual([
+			[{ type: "text", text: "background finished" }],
+			[{ type: "text", text: "worker finished" }],
+			[{ type: "text", text: "next" }],
+		]);
 	});
 });
 

@@ -16,6 +16,7 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 	type ToolResultMessage,
+	type UserMessage,
 } from "@earendil-works/pi-ai";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
@@ -129,6 +130,7 @@ interface Binding {
 	permission: PendingPermission | undefined;
 	pendingTools: Map<string, PendingPiTool>;
 	lateResults: LateResult[];
+	followUps: UserMessage[];
 	toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
 	bridge: PiMcpBridge | undefined;
 	toolFingerprint: string;
@@ -281,6 +283,15 @@ export class AntigravityRuntime {
 			return sessionModels(session)?.availableModels ?? [];
 		} finally {
 			await connection.close();
+		}
+	}
+
+	/** Only a parked prompt would consume this message without sending it to ACP. */
+	deferSteering(piSessionId: string, message: UserMessage): void {
+		for (const binding of this.resolvedBindings) {
+			if (binding.activitySessionId !== piSessionId || !(binding.permission || binding.pendingTools.size)) continue;
+			binding.followUps.push(message);
+			return;
 		}
 	}
 
@@ -891,19 +902,20 @@ export class AntigravityRuntime {
 					await restartFreshForRetry(activeWriter, retryContext, "agent execution error");
 					continue;
 				}
-				if (response.stopReason !== "end_turn" || binding.abortRequested || binding.lateResults.length === 0) break;
+				if (response.stopReason !== "end_turn" || binding.abortRequested) break;
+				if (binding.lateResults.length > 0) {
+					this.decide(binding, "prompt", { lateResults: binding.lateResults.length });
+					const prompt = followUpPrompt(binding.lateResults.splice(0));
+					pendingPrompt = () => binding.connection.prompt({ sessionId: binding.session.sessionId, prompt }, options.signal);
+				} else {
+					const message = binding.followUps.shift();
+					if (!message) break;
+					const followUp = adaptPromptToCapabilities(buildPromptParts({ messages: [message] }, false, 0), binding.initialize);
+					binding.writer?.endBlock();
+					pendingPrompt = () => this.sendBatchedPrompt(binding, followUp, { fresh: false, from: 0, to: 1 }, options.signal);
+				}
 				this.metrics.record(response, usageFromPrompt(response));
-				this.decide(binding, "prompt", { lateResults: binding.lateResults.length });
 				binding.turnOutputOffset = 0;
-				const followUp = followUpPrompt(binding.lateResults.splice(0));
-				pendingPrompt = () =>
-					binding.connection.prompt(
-						{
-							sessionId: binding.session.sessionId,
-							prompt: followUp,
-						},
-						options.signal,
-					);
 			}
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 			const activeWriter = binding.writer ?? writer;
@@ -954,6 +966,7 @@ export class AntigravityRuntime {
 			completeTurn?.();
 			binding.turnCompletion = undefined;
 			binding.lateResults = [];
+			binding.followUps = [];
 			binding.abortRequested = false;
 			binding.replayingContext = false;
 			binding.writer = undefined;
@@ -1227,6 +1240,7 @@ export class AntigravityRuntime {
 				permission: undefined,
 				pendingTools: new Map(),
 				lateResults: [],
+				followUps: [],
 				toolBatchTimer: undefined,
 				bridge,
 				toolFingerprint: piToolFingerprint(tools),

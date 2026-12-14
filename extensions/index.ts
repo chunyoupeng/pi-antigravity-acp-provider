@@ -45,6 +45,25 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 	const { provider } = createAntigravityProvider(runtime);
 	pi.registerProvider(provider);
 
+	// Tool and permission continuations resume the same ACP prompt and can only return results.
+	pi.on("input", (event, ctx) => {
+		if (event.streamingBehavior !== "steer" || ctx.model?.provider !== provider.id) return;
+		pi.sendUserMessage(
+			event.images?.length ? [{ type: "text", text: event.text }, ...event.images] : event.text,
+			{ deliverAs: "followUp", expandPromptTemplates: event.source !== "extension" },
+		);
+		return { action: "handled" };
+	});
+
+	// sendMessage skips input hooks. Only queued messages reach this event;
+	// triggerTurn:false entries are appended directly to Pi's history.
+	pi.on("message_start", ({ message }, ctx) => {
+		if (message.role !== "custom" || ctx.model?.provider !== provider.id) return;
+		runtime.deferSteering(ctx.sessionManager.getSessionId(), {
+			role: "user", content: message.content, timestamp: message.timestamp,
+		});
+	});
+
 	pi.registerTool({
 		name: PERMISSION_TOOL_NAME,
 		label: "Antigravity ACP Permission",
