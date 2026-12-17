@@ -532,11 +532,15 @@ export class AntigravityAcpConnection {
 		// Listen only during this prompt: old errors in stderrTail must not be
 		// blamed for a later turn. This connection owns one runtime binding.
 		const diagnostics = new BackendDiagnostics();
-		const onStderr = (chunk: string) => diagnostics.write(chunk);
+		const network = this.process.createNetworkActivity();
+		const onStderr = (chunk: string) => {
+			diagnostics.write(chunk);
+			if (diagnostics.error) network?.stop();
+		};
 		this.process.child.stderr.on("data", onStderr);
 		let rejectStall!: (error: Error) => void;
 		const stalled = new Promise<never>((_resolve, reject) => { rejectStall = reject; });
-		const watchdog = new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, (busy, ms) => {
+		const watchdog: PromptWatchdog = new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, (busy, ms) => {
 			const error = new AntigravityAcpError("timeout",
 				`Antigravity ACP session/prompt timed out: no ${busy ? "tool/permission " : ""}progress for ${ms}ms; ` +
 				describeBackendSilence(diagnostics.error) + " Retry the turn later or switch models.");
@@ -545,7 +549,11 @@ export class AntigravityAcpConnection {
 			}
 			rejectStall(error);
 			void this.close().catch(() => undefined);
-		}, this.promptStallAbortMs, undefined, firstEventTimeoutMs ?? 60_000, this.handlers.onWait);
+		}, this.promptStallAbortMs, network && {
+			start: (ms) => { if (!diagnostics.error) network.start(ms); },
+			stop: () => network.stop(),
+			active: (ms) => !diagnostics.error && this.activeWatchdog(request.sessionId) === watchdog && network.active(ms),
+		}, firstEventTimeoutMs ?? 60_000, this.handlers.onWait);
 		const previous = existing?.at(-1);
 		if (previous) watchdog.seedTools(previous.activeTools());
 		const stack = existing ?? [];

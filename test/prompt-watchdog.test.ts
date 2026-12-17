@@ -2,6 +2,10 @@ import type { SessionNotification } from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PromptWatchdog } from "../src/acp/prompt-watchdog.js";
 
+function activity(active: (ms: number) => boolean) {
+	return { start: vi.fn(), stop: vi.fn(), active };
+}
+
 afterEach(() => vi.useRealTimers());
 function watchdog() {
 	vi.useFakeTimers();
@@ -88,7 +92,7 @@ describe("bounded prompt progress watchdog", () => {
 		vi.useFakeTimers();
 		const timeout = vi.fn();
 		let streaming = true;
-		const watch = new PromptWatchdog(60_000, 60_000, timeout, 150, () => streaming);
+		const watch = new PromptWatchdog(60_000, 60_000, timeout, 150, activity(() => streaming));
 		watch.arm();
 		vi.advanceTimersByTime(550);
 		expect(timeout).not.toHaveBeenCalled();
@@ -101,10 +105,48 @@ describe("bounded prompt progress watchdog", () => {
 	it("still applies the idle timeout while the upstream response streams", () => {
 		vi.useFakeTimers();
 		const timeout = vi.fn();
-		const watch = new PromptWatchdog(1000, 60_000, timeout, 150, () => true);
+		const watch = new PromptWatchdog(1000, 60_000, timeout, 150, activity(() => true));
 		watch.arm();
 		vi.advanceTimersByTime(1000);
 		expect(timeout).toHaveBeenCalledExactlyOnceWith(false, 1000);
+		watch.dispose();
+	});
+
+	it.each([
+		{ stream: false, initial: 30_000, cap: 240_000 },
+		{ stream: false, initial: 60_000, cap: 240_000 },
+		{ stream: true, initial: 60_000, cap: 360_000 },
+	])("bounds network grace without counting it as progress ($cap, $initial)", ({ stream, initial, cap }) => {
+		vi.useFakeTimers();
+		const timeout = vi.fn(), wait = vi.fn();
+		const observer = activity(() => true);
+		const watch = new PromptWatchdog(600_000, 3_600_000, timeout, 120_000, observer, initial, wait);
+		watch.arm();
+		if (stream) watch.noteUpdate(update);
+		vi.advanceTimersByTime(cap - 1);
+		expect(watch.hasReceivedProgress).toBe(stream);
+		expect(wait).toHaveBeenCalledWith(stream ? "stream" : "initial");
+		expect(timeout).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(timeout).toHaveBeenCalledExactlyOnceWith(false, cap);
+		watch.dispose();
+	});
+
+	it("checks again after 30s, resets on output and stops sampling during work", () => {
+		vi.useFakeTimers();
+		const timeout = vi.fn();
+		const observer = activity((ms) => ms === 120_000);
+		const watch = new PromptWatchdog(600_000, 3_600_000, timeout, 120_000, observer, 60_000);
+		watch.arm();
+		watch.noteUpdate(update);
+		vi.advanceTimersByTime(125_000);
+		watch.noteUpdate(tool("in_progress"));
+		expect(observer.start).toHaveBeenCalledTimes(2);
+		vi.advanceTimersByTime(200_000);
+		expect(timeout).not.toHaveBeenCalled();
+		watch.noteUpdate(tool("completed"));
+		vi.advanceTimersByTime(150_000);
+		expect(timeout).toHaveBeenCalledExactlyOnceWith(false, 150_000);
 		watch.dispose();
 	});
 

@@ -2,6 +2,12 @@ import type { SessionNotification } from "@agentclientprotocol/sdk";
 
 export type PromptWait = "initial" | "stream" | "work";
 
+export interface PromptActivity {
+	start(stallMs: number): void;
+	stop(): void;
+	active(silentMs: number): boolean;
+}
+
 /** Progress, not total turn duration, bounds a prompt. Outstanding work gets
  * a longer but still finite inactivity window; a lost tool update cannot hang forever. */
 export class PromptWatchdog {
@@ -21,7 +27,7 @@ export class PromptWatchdog {
 		private readonly workIdleMs: number,
 		private readonly onTimeout: (busy: boolean, timeoutMs: number) => void,
 		private readonly stallAbortMs?: number,
-		private readonly upstreamActive?: () => boolean,
+		private readonly activity?: PromptActivity,
 		private readonly firstEventTimeoutMs?: number,
 		private readonly onWait?: (phase: PromptWait | undefined) => void,
 	) {
@@ -58,6 +64,7 @@ export class PromptWatchdog {
 	}
 
 	arm(): void {
+		this.activity?.stop();
 		this.clearWait();
 		if (this.timer) clearTimeout(this.timer);
 		if (this.stallAbortTimer) clearTimeout(this.stallAbortTimer);
@@ -69,6 +76,7 @@ export class PromptWatchdog {
 			this.timer = undefined;
 			if (this.disposed || this.fired) return;
 			this.fired = true;
+			this.activity?.stop();
 			this.onTimeout(busy, duration);
 		}, duration);
 		this.timer.unref?.();
@@ -89,6 +97,7 @@ export class PromptWatchdog {
 			this.waitTimer.unref?.();
 		}
 		if (!busy && stallMs !== undefined && stallMs < duration) {
+			this.activity?.start(stallMs);
 			this.scheduleStallAbort(stallMs, stallMs);
 		}
 	}
@@ -117,6 +126,7 @@ export class PromptWatchdog {
 
 	dispose(): void {
 		this.disposed = true;
+		this.activity?.stop();
 		this.clearWait();
 		if (this.timer) clearTimeout(this.timer);
 		if (this.stallAbortTimer) clearTimeout(this.stallAbortTimer);
@@ -136,12 +146,19 @@ export class PromptWatchdog {
 		this.stallAbortTimer = setTimeout(() => {
 			this.stallAbortTimer = undefined;
 			if (this.disposed || this.fired) return;
-			// Active upstream inference (including pre-first-chunk tool-call generation)
-			// is real progress that Antigravity has not relayed over ACP yet.
-			if (this.upstreamActive?.()) {
-				this.scheduleStallAbort(silentMs + stepMs, stepMs);
+			// Transport activity is weaker than ACP progress. Never re-arm the independent
+			// idle timer, switch phases or mark the prompt non-retryable on its account.
+			const limit = this.receivedProgress ? 360_000 : 240_000;
+			if (silentMs < limit && this.activity?.active(silentMs)) {
+				if (!this.waiting && this.onWait) {
+					this.waiting = true;
+					this.onWait(this.receivedProgress ? "stream" : "initial");
+				}
+				const grace = Math.min(stepMs, 30_000, limit - silentMs);
+				this.scheduleStallAbort(silentMs + grace, grace);
 				return;
 			}
+			this.activity?.stop();
 			this.fired = true;
 			this.onTimeout(false, silentMs);
 		}, stepMs);

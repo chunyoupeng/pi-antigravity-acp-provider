@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { resolveConfigRoot } from "../config.js";
 import { type AgyCliAgent, resolveAntigravityAcpLaunch } from "./antigravity.js";
 import { redact } from "./errors.js";
+import { macDownlink, PromptNetworkActivity } from "./network-activity.js";
 import { applyAcpProxyEnvironment } from "./proxy.js";
 const STDERR_LIMIT = 16 * 1024;
 // Rotated once to `.1` when a new server starts past this size.
@@ -139,6 +140,7 @@ export class AntigravityProcess {
 	private log: fs.WriteStream | undefined;
 	private logPartial = "";
 	private ignoredStdoutNoise = 0;
+	private readonly observeNetwork: boolean;
 	private settled = false;
 	private closing?: Promise<void>;
 
@@ -168,6 +170,8 @@ export class AntigravityProcess {
 		});
 
 		const env = applyDefaultTlsEnvironment(applyAcpProxyEnvironment(options.env ?? process.env));
+		this.observeNetwork = process.platform === "darwin" && !options.command && !options.entryPath &&
+			env.PI_ANTIGRAVITY_NETWORK_ACTIVITY !== "0" && !env.HTTPS_PROXY && !env.https_proxy;
 		const child = spawn(command, args, {
 			cwd: path.resolve(options.cwd),
 			env,
@@ -196,6 +200,13 @@ export class AntigravityProcess {
 
 	get pid(): number | undefined {
 		return this.child.pid;
+	}
+
+	createNetworkActivity(): PromptNetworkActivity | undefined {
+		if (!this.observeNetwork || !this.pid) return undefined;
+		return new PromptNetworkActivity(macDownlink(this.pid), (message) => {
+			this.log?.write(`${new Date().toISOString()} network pid=${this.pid} ${message}\n`);
+		});
 	}
 
 	get stderrTail(): string {

@@ -163,7 +163,9 @@ CI (`workflow_dispatch`) checks Node 22.19.0 and 24 with typechecking, unit test
 
 ### Turn progress and recovery
 
-On a reused live process, 30 seconds without initial progress triggers one fresh retry if the turn has produced no output or tool/permission activity. New processes (including retries) get 60 seconds for initial progress. After streaming starts, 120 seconds of inactivity ends the prompt. Usage reports, empty text chunks and session metadata do not reset these deadlines.
+The initial progress check is at 30 seconds for a reused live process, or 60 seconds for a new process (including retries). After streaming starts, the inactivity check is at 120 seconds. A reused process gets one fresh retry on initial timeout only if there has been no output or tool/permission activity. Usage reports, empty text chunks and session metadata do not reset these deadlines.
+
+On macOS, during prolonged silence, the provider samples the native agy child's TCP receive counters with nettop, matching the system-resolved Google backend on port 443. Repeated increases on the same socket can defer a check by 30 seconds at a time, up to 4 minutes of initial or 6 minutes of mid-stream silence. This is not proof of inference progress: it never resets the independent 10-minute idle deadline. No proxy, TLS inspection, system changes or payload capture are involved. The server log records aggregate sample counts, byte deltas and decisions, not socket addresses. Explicit HTTPS proxies, unavailable sampling and recognized backend errors use the original deadlines. Set `PI_ANTIGRAVITY_NETWORK_ACTIVITY=0` before starting Pi to disable observation.
 
 An outstanding native tool, parked Pi tool, or permission request gets a finite 60-minute no-progress window. Cancellation sends `session/cancel`, resolves parked requests, and terminates unresponsive processes after a 1.5-second grace period. Interactive permission requests keep a 2-minute limit.
 
