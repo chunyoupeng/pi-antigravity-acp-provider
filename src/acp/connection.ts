@@ -53,6 +53,8 @@ export function isPromptFirstEventTimeout(error: unknown): boolean {
 export interface AntigravityPromptOptions {
 	/** Bound silence before the first progress event arrives (e.g. half-open socket on a reused process). */
 	firstEventTimeoutMs?: number;
+	/** Allow a concurrent session/prompt on the same session to steer a running turn. */
+	allowConcurrent?: boolean;
 }
 
 export interface AntigravityConnectionHandlers {
@@ -87,7 +89,7 @@ export class AntigravityAcpConnection {
 	private readonly promptIdleTimeoutMs: number;
 	private readonly promptWorkIdleTimeoutMs: number;
 	private readonly promptStallAbortMs: number;
-	private readonly watchdogs = new Map<string, PromptWatchdog>();
+	private readonly watchdogs = new Map<string, PromptWatchdog[]>();
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
 	private readonly sessions = new Map<string, SessionState>();
@@ -137,7 +139,7 @@ export class AntigravityAcpConnection {
 		this.connection = new ClientSideConnection(
 			() => ({
 				requestPermission: async (request) => {
-					const release = this.watchdogs.get(request.sessionId)?.beginPermission();
+					const release = this.activeWatchdog(request.sessionId)?.beginPermission();
 					try {
 						return (await this.handlers.onPermission?.(request)) ?? { outcome: { outcome: "cancelled" } };
 					} finally {
@@ -145,7 +147,7 @@ export class AntigravityAcpConnection {
 					}
 				},
 				sessionUpdate: async (notification) => {
-					this.watchdogs.get(notification.sessionId)?.noteUpdate(notification);
+					this.activeWatchdog(notification.sessionId)?.noteUpdate(notification);
 					if (notification.update.sessionUpdate === "config_option_update") {
 						this.updateSessionState(notification.sessionId, notification.update);
 					} else if (notification.update.sessionUpdate === "current_mode_update") {
@@ -379,7 +381,7 @@ export class AntigravityAcpConnection {
 
 	/** A parked Pi tool gets the bounded work-inactivity window, not an absolute deadline. */
 	holdPromptWatchdog(sessionId: string): () => void {
-		return this.watchdogs.get(sessionId)?.hold() ?? (() => undefined);
+		return this.activeWatchdog(sessionId)?.hold() ?? (() => undefined);
 	}
 
 	async listSessions(cwd: string | undefined, signal?: AbortSignal): Promise<ListSessionsResponse> {
@@ -404,7 +406,7 @@ export class AntigravityAcpConnection {
 
 	async prompt(request: PromptRequest, signal?: AbortSignal, options?: AntigravityPromptOptions): Promise<PromptResponse> {
 		if (signal?.aborted) throw abortError();
-		const pending = this.withProgressWatchdog(request, options?.firstEventTimeoutMs);
+		const pending = this.withProgressWatchdog(request, options);
 		if (!signal) return pending;
 
 		return new Promise<PromptResponse>((resolve, reject) => {
@@ -514,10 +516,19 @@ export class AntigravityAcpConnection {
 		});
 	}
 
-	private async withProgressWatchdog(request: PromptRequest, firstEventTimeoutMs?: number): Promise<PromptResponse> {
-		if (this.watchdogs.has(request.sessionId)) {
+	private activeWatchdog(sessionId: string): PromptWatchdog | undefined {
+		return this.watchdogs.get(sessionId)?.at(-1);
+	}
+
+	private async withProgressWatchdog(
+		request: PromptRequest,
+		options?: AntigravityPromptOptions,
+	): Promise<PromptResponse> {
+		const existing = this.watchdogs.get(request.sessionId);
+		if (existing?.length && !options?.allowConcurrent) {
 			throw new AntigravityAcpError("invalid_input", "An ACP prompt is already running for this session");
 		}
+		const firstEventTimeoutMs = options?.firstEventTimeoutMs;
 		// Listen only during this prompt: old errors in stderrTail must not be
 		// blamed for a later turn. This connection owns one runtime binding.
 		const diagnostics = new BackendDiagnostics();
@@ -535,7 +546,11 @@ export class AntigravityAcpConnection {
 			rejectStall(error);
 			void this.close().catch(() => undefined);
 		}, this.promptStallAbortMs, undefined, firstEventTimeoutMs ?? 60_000, this.handlers.onWait);
-		this.watchdogs.set(request.sessionId, watchdog);
+		const previous = existing?.at(-1);
+		if (previous) watchdog.seedTools(previous.activeTools());
+		const stack = existing ?? [];
+		stack.push(watchdog);
+		if (!existing) this.watchdogs.set(request.sessionId, stack);
 		watchdog.arm();
 		try {
 			return await Promise.race([
@@ -545,7 +560,14 @@ export class AntigravityAcpConnection {
 		} finally {
 			watchdog.dispose();
 			this.process.child.stderr.off("data", onStderr);
-			this.watchdogs.delete(request.sessionId);
+			const current = this.watchdogs.get(request.sessionId);
+			if (current) {
+				const wasTop = current.at(-1) === watchdog;
+				const index = current.lastIndexOf(watchdog);
+				if (index >= 0) current.splice(index, 1);
+				if (current.length === 0) this.watchdogs.delete(request.sessionId);
+				else if (wasTop) current.at(-1)?.arm();
+			}
 		}
 	}
 

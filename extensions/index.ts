@@ -1,3 +1,4 @@
+import type { UserMessage } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -45,14 +46,31 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 	const { provider } = createAntigravityProvider(runtime);
 	pi.registerProvider(provider);
 
-	// Tool and permission continuations resume the same ACP prompt and can only return results.
+	// Live steer active ACP turns via concurrent session/prompt when not parked on Pi tools or permissions.
+	// Slash inputs fall back to followUp so Pi expands skills and prompt templates before sending.
 	pi.on("input", (event, ctx) => {
 		if (event.streamingBehavior !== "steer" || ctx.model?.provider !== provider.id) return;
+		const canExpandSlash = event.source !== "extension" && event.text.startsWith("/");
+		const sessionId = ctx.sessionManager?.getSessionId?.();
+		if (!canExpandSlash && sessionId) {
+			const content: UserMessage["content"] = event.images?.length
+				? [{ type: "text", text: event.text }, ...event.images]
+				: [{ type: "text", text: event.text }];
+			if (runtime.steer(sessionId, { role: "user", content, timestamp: Date.now() })) {
+				return;
+			}
+		}
 		pi.sendUserMessage(
 			event.images?.length ? [{ type: "text", text: event.text }, ...event.images] : event.text,
 			{ deliverAs: "followUp", expandPromptTemplates: event.source !== "extension" },
 		);
 		return { action: "handled" };
+	});
+
+	pi.on("agent_end", (_event, ctx) => {
+		if (ctx.model?.provider !== provider.id) return;
+		const sessionId = ctx.sessionManager?.getSessionId?.();
+		if (sessionId) runtime.cancelUnadoptedSteers(sessionId);
 	});
 
 	// sendMessage skips input hooks. Only queued messages reach this event;

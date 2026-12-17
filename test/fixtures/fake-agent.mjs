@@ -24,6 +24,7 @@ let effort = "high";
 let permissionPromptId;
 let hangingPromptId;
 let bridgePromptId;
+let steerableTurn;
 let mcpServer;
 let clientCapabilities;
 const sessionMeta = {};
@@ -55,6 +56,11 @@ for await (const line of rl) {
 		if (message.method === "session/cancel" && bridgePromptId !== undefined) {
 			send({ jsonrpc: "2.0", id: bridgePromptId, result: { stopReason: "cancelled" } });
 			bridgePromptId = undefined;
+		}
+		if (message.method === "session/cancel" && steerableTurn) {
+			clearTimeout(steerableTurn.timer);
+			send({ jsonrpc: "2.0", id: steerableTurn.id, result: { stopReason: "cancelled" } });
+			steerableTurn = undefined;
 		}
 		continue;
 	}
@@ -243,6 +249,40 @@ for await (const line of rl) {
 			continue;
 		}
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		if (steerableTurn) {
+			if (scenario === "reject-concurrent-prompt") {
+				send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Prompt already running" } });
+				continue;
+			}
+			const previous = steerableTurn;
+			clearTimeout(previous.timer);
+			// Mirror agy acp 1.5.30 Lease.Superseded: immediately settle the previous prompt with end_turn.
+			send({ jsonrpc: "2.0", id: previous.id, result: { stopReason: "end_turn" } });
+			const latestText = text;
+			const sessionId = params.sessionId;
+			const timer = setTimeout(() => {
+				if (steerableTurn?.id !== id) return;
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: previous.toolCallId, status: "completed", rawOutput: { exitCode: 0, stdout: "done" } } } });
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `STEERED: ${latestText}` } } } });
+				steerableTurn = undefined;
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			}, 40);
+			steerableTurn = { id, sessionId, toolCallId: previous.toolCallId, timer };
+			continue;
+		}
+		if (text === "steer native work") {
+			const toolCallId = `steer-call-${id}`;
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call", toolCallId, title: "Run command", kind: "execute", status: "in_progress", rawInput: { command: "sleep 3" } } } });
+			const timer = setTimeout(() => {
+				if (steerableTurn?.id !== id) return;
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: { exitCode: 0, stdout: "done" } } } });
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ORIGINAL_UNSTEERED" } } } });
+				steerableTurn = undefined;
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			}, scenario === "reject-concurrent-prompt" ? 120 : 5_000);
+			steerableTurn = { id, sessionId: params.sessionId, toolCallId, timer };
+			continue;
+		}
 		// Handoffs carry the original request explicitly, but tell the agent not
 		// to repeat completed actions. Model that instruction rather than treating
 		// scenario keywords in the replayed request as a fresh tool invocation.

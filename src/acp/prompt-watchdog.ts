@@ -46,6 +46,17 @@ export class PromptWatchdog {
 		return this.receivedProgress;
 	}
 
+	/** Snapshot in-flight native tool IDs so a superseding steer prompt inherits active work. */
+	activeTools(): string[] {
+		return [...this.tools];
+	}
+
+	/** Seed active native tool IDs carried over from a superseded prompt on the same session. */
+	seedTools(toolIds: Iterable<string>): void {
+		if (this.disposed || this.fired) return;
+		for (const toolId of toolIds) this.tools.add(toolId);
+	}
+
 	arm(): void {
 		this.clearWait();
 		if (this.timer) clearTimeout(this.timer);

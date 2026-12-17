@@ -108,6 +108,15 @@ interface LateResult {
 	result: ToolResultMessage;
 }
 
+/** A concurrent session/prompt sent mid-turn to steer a running ACP turn. */
+interface InFlightSteer {
+	steerKey: string;
+	abortController: AbortController;
+	promise: Promise<PromptResponse>;
+	failed: boolean;
+	adopted: boolean;
+}
+
 interface Binding {
 	key: string;
 	cwd: string;
@@ -131,6 +140,14 @@ interface Binding {
 	pendingTools: Map<string, PendingPiTool>;
 	lateResults: LateResult[];
 	followUps: UserMessage[];
+	/** True while an ACP prompt (or an unadopted steer handoff) is live on this binding. */
+	promptActive: boolean;
+	/** Concurrent session/prompt calls dispatched by live steering, awaiting adoption by Pi's next turn. */
+	inFlightSteers: InFlightSteer[];
+	/** Updates received during the handoff gap between a superseded prompt resolving and Pi's next writer attaching. */
+	bufferedUpdates: SessionNotification[];
+	/** Waiters paused until Pi attaches the next turn's writer after a steer handoff. */
+	writerWaiters: Array<() => void>;
 	toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
 	bridge: PiMcpBridge | undefined;
 	toolFingerprint: string;
@@ -295,6 +312,97 @@ export class AntigravityRuntime {
 		}
 	}
 
+	/**
+	 * Dispatch a concurrent `session/prompt` to steer an active ACP turn in place.
+	 * Returns true if the steer was accepted (caller should let Pi queue it in `agent.steer`);
+	 * returns false when no active non-parked ACP prompt is running (caller should fall back to `followUp`).
+	 */
+	steer(piSessionId: string, message: UserMessage): boolean {
+		if (this.disposed || !piSessionId) return false;
+		const binding = this.findSteerableBinding(piSessionId);
+		if (!binding) return false;
+		let prompt: ContentBlock[];
+		try {
+			prompt = adaptPromptToCapabilities(buildPromptParts({ messages: [message] }, false, 0), binding.initialize).prompt;
+		} catch {
+			return false;
+		}
+		const abortController = new AbortController();
+		const steer: InFlightSteer = {
+			steerKey: steerMessageKey(message),
+			abortController,
+			promise: undefined as unknown as Promise<PromptResponse>,
+			failed: false,
+			adopted: false,
+		};
+		steer.promise = new Promise<PromptResponse>((resolve, reject) => {
+			// Defer wire dispatch one tick so Pi synchronously queues the message in agent.steer
+			// before the server can resolve the superseded prompt.
+			setImmediate(() => {
+				if (abortController.signal.aborted || this.disposed || !this.resolvedBindings.has(binding)) {
+					reject(abortError());
+					return;
+				}
+				this.decide(binding, "steer", {
+					bytes: Buffer.byteLength(JSON.stringify(prompt), "utf8"),
+					inFlight: binding.inFlightSteers.length,
+				});
+				binding.connection
+					.prompt({ sessionId: binding.session.sessionId, prompt }, abortController.signal, { allowConcurrent: true })
+					.then(resolve, reject);
+			});
+		});
+		// Keep rejections observed before Pi's next turn adopts this steer; mark failures for graceful fallback.
+		steer.promise.then(
+			() => undefined,
+			() => {
+				steer.failed = true;
+				wakeWriterWaiters(binding);
+			},
+		);
+		binding.inFlightSteers.push(steer);
+		return true;
+	}
+
+	/** Cancel any unadopted live steers if Pi's agent loop ended without starting their turn (e.g. Esc cleared queue). */
+	cancelUnadoptedSteers(piSessionId: string): void {
+		if (!piSessionId) return;
+		for (const binding of this.resolvedBindings) {
+			if (binding.activitySessionId !== piSessionId) continue;
+			const hadUnadopted = hasUnadoptedSteer(binding);
+			if (hadUnadopted) {
+				abortInFlightSteers(binding);
+				void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
+				binding.needsReconstruction = true;
+				if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
+				if (!binding.turnCompletion && this.resolvedBindings.has(binding) && binding.connection.process.alive) {
+					this.armIdleClose(binding);
+				}
+			} else if (binding.inFlightSteers.length > 0) {
+				binding.inFlightSteers = [];
+			}
+			return;
+		}
+	}
+
+	private findSteerableBinding(piSessionId: string): Binding | undefined {
+		for (const binding of this.resolvedBindings) {
+			if (binding.activitySessionId !== piSessionId) continue;
+			if (
+				!binding.promptActive ||
+				binding.replayingContext ||
+				binding.abortRequested ||
+				binding.permission !== undefined ||
+				binding.pendingTools.size > 0 ||
+				!binding.connection.process.alive
+			) {
+				return undefined;
+			}
+			return binding;
+		}
+		return undefined;
+	}
+
 	/** Closes an idle persistent binding's ACP process. Preserves the saved session
 	 * record for future resume unless `options.removeSaved` is true (e.g. after compaction). */
 	async releaseIdleBinding(
@@ -315,7 +423,7 @@ export class AntigravityRuntime {
 			if (removeSaved) this.sessionStore?.remove(piSessionId);
 			return false;
 		}
-		if (binding.turnCompletion || binding.permission || binding.pendingTools.size > 0) return false;
+		if (binding.turnCompletion || binding.permission || binding.pendingTools.size > 0 || hasUnadoptedSteer(binding)) return false;
 		await this.dropBinding(key, binding, reason, removeSaved);
 		return true;
 	}
@@ -329,7 +437,7 @@ export class AntigravityRuntime {
 			if (!key.startsWith("sid:") || key === keepKey) continue;
 			const binding = await pending.catch(() => undefined);
 			if (!binding || !this.resolvedBindings.has(binding)) continue;
-			if (binding.turnCompletion || binding.permission || binding.pendingTools.size > 0) continue;
+			if (binding.turnCompletion || binding.permission || binding.pendingTools.size > 0 || hasUnadoptedSteer(binding)) continue;
 			await this.dropBinding(key, binding, reason, false);
 			released += 1;
 		}
@@ -510,7 +618,7 @@ export class AntigravityRuntime {
 					return;
 				}
 				// Never change policy under an executing turn or leave an unsupported session alive.
-				if (!flagChanged && !binding.turnCompletion && wireMode !== undefined) {
+				if (!flagChanged && !binding.turnCompletion && !hasUnadoptedSteer(binding) && wireMode !== undefined) {
 					try {
 						await binding.connection.setMode(binding.session.sessionId, wireMode);
 						if (this.confirmedMode(binding) === wireMode) {
@@ -579,6 +687,7 @@ export class AntigravityRuntime {
 		this.bindings.clear();
 		for (const binding of this.resolvedBindings) {
 			clearIdleClose(binding);
+			abortInFlightSteers(binding);
 			cancelPermission(binding);
 			cancelPiTools(binding, "Provider shut down before Pi returned the tool result");
 		}
@@ -722,8 +831,6 @@ export class AntigravityRuntime {
 					throw error;
 				}
 			}
-			binding.turnOutputOffset = 0;
-			attachWriter(binding, writer);
 
 			const fresh = binding.messageCount === 0;
 			let unseenStart = binding.messageCount;
@@ -738,16 +845,50 @@ export class AntigravityRuntime {
 					unseenStart += 1;
 				}
 			}
-			let parts = adaptPromptToCapabilities(
-				buildPromptParts(context, fresh, unseenStart),
-				binding.initialize,
-			);
+
+			// Drop any concurrent steer attempts already adopted or rejected so normal prompting sends them.
+			binding.inFlightSteers = binding.inFlightSteers.filter((steer) => !steer.adopted && !steer.failed);
+			let adoptedSteer: InFlightSteer | undefined;
+			let extraSteerFollowUps: UserMessage[] = [];
+			if (binding.inFlightSteers.length > 0) {
+				const match = fresh ? undefined : matchInFlightSteers(binding.inFlightSteers, context.messages.slice(unseenStart));
+				if (match) {
+					const consumed = binding.inFlightSteers.splice(0, match.matched);
+					for (const steer of consumed) steer.adopted = true;
+					adoptedSteer = consumed.at(-1);
+					extraSteerFollowUps = match.extraUsers;
+				} else {
+					// Antigravity already received a steer that does not match Pi's history; rebuild cleanly.
+					abortInFlightSteers(binding);
+					await this.dropBinding(key, binding, "steer diverged", true);
+					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, options.sessionId);
+					if (binding.modelId !== acpModelId) {
+						try {
+							await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal, resolveAcpThinking(model, acpModelId));
+							binding.modelId = acpModelId;
+						} catch (error) {
+							await this.invalidateBinding(binding, "model selection failed");
+							throw error;
+						}
+					}
+				}
+			}
+
+			const effectiveFresh = binding.messageCount === 0;
+			let parts = adoptedSteer
+				? { warmupPrompts: [], prompt: [], messageCount: context.messages.length }
+				: adaptPromptToCapabilities(
+					buildPromptParts(context, effectiveFresh, effectiveFresh ? 0 : unseenStart),
+					binding.initialize,
+				);
 			await this.modeChanges;
 			this.assertEpoch(epoch);
 			if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== binding.wireMode || !binding.connection.process.alive) {
 				await this.invalidateBinding(binding, "permission mode changed or process exited before prompting");
 				throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
 			}
+			binding.turnOutputOffset = 0;
+			attachWriter(binding, writer);
 			binding.instructionsFingerprint = instructionFingerprint(context);
 			binding.needsReconstruction = false;
 			binding.pendingContextCount = context.messages.length;
@@ -759,20 +900,35 @@ export class AntigravityRuntime {
 			});
 			if (options.signal) {
 				const promptBinding = binding;
-				onTurnAbort = () => abortTurn(promptBinding);
+				const steerAbort = adoptedSteer?.abortController;
+				onTurnAbort = () => {
+					abortTurn(promptBinding);
+					steerAbort?.abort();
+				};
 				options.signal.addEventListener("abort", onTurnAbort, { once: true });
 				if (options.signal.aborted) onTurnAbort();
 			}
-			binding.toolTracker.clear();
-			binding.turnHadTool = false;
+			if (!adoptedSteer) {
+				binding.toolTracker.clear();
+				binding.turnHadTool = false;
+			}
 			binding.lateResults = [];
+			if (extraSteerFollowUps.length > 0) binding.followUps.push(...extraSteerFollowUps);
 			binding.updateQueue = Promise.resolve();
+			if (adoptedSteer) {
+				const buffered = binding.bufferedUpdates.splice(0);
+				for (const notification of buffered) {
+					void this.consumeUpdate(binding, notification);
+				}
+				wakeWriterWaiters(binding);
+			}
 			// The saved record describes the session only between prompts. A turn that
 			// dies midway leaves steps in Antigravity that Pi's history repeats, so the
 			// next binding must start fresh rather than resume and replay it.
 			if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
+			binding.promptActive = true;
 			const firstEventTimeoutMs =
-				!fresh && binding.completedTurns > 0 && this.reusedFirstEventTimeoutMs > 0
+				!effectiveFresh && !adoptedSteer && binding.completedTurns > 0 && this.reusedFirstEventTimeoutMs > 0
 					? this.reusedFirstEventTimeoutMs
 					: undefined;
 			let retriedFresh = false;
@@ -780,18 +936,20 @@ export class AntigravityRuntime {
 				!retriedFresh && !binding.turnHadTool && binding.pendingTools.size === 0 && !binding.permission &&
 				activeWriter.message.content.length === 0 && !activeWriter.finished &&
 				!binding.abortRequested && !options.signal?.aborted;
-			let pendingPrompt: () => Promise<PromptResponse> = () =>
-				this.sendBatchedPrompt(
-					binding,
-					parts,
-					{
-						fresh,
-						from: fresh ? 0 : unseenStart,
-						to: context.messages.length,
-						...(firstEventTimeoutMs !== undefined ? { firstEventTimeoutMs } : {}),
-					},
-					options.signal,
-				);
+			let pendingPrompt: () => Promise<PromptResponse> = adoptedSteer
+				? () => adoptedSteer.promise
+				: () =>
+					this.sendBatchedPrompt(
+						binding,
+						parts,
+						{
+							fresh: effectiveFresh,
+							from: effectiveFresh ? 0 : unseenStart,
+							to: context.messages.length,
+							...(firstEventTimeoutMs !== undefined ? { firstEventTimeoutMs } : {}),
+						},
+						options.signal,
+					);
 			const restartFreshForRetry = async (
 				activeWriter: PiEventWriter,
 				retryContext: Context,
@@ -854,6 +1012,7 @@ export class AntigravityRuntime {
 				binding.toolTracker.clear();
 				binding.lateResults = [];
 				binding.updateQueue = Promise.resolve();
+				binding.promptActive = true;
 				if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
 				pendingPrompt = () =>
 					this.sendBatchedPrompt(
@@ -936,8 +1095,6 @@ export class AntigravityRuntime {
 			binding.completedTurns += 1;
 			binding.messageCount = binding.pendingContextCount || parts.messageCount;
 			binding.historyFingerprint = binding.pendingContextFingerprint;
-			binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
-			this.persistBinding(binding);
 			this.decide(binding, "end", { stop: response.stopReason, tokens: activeWriter.message.usage.totalTokens });
 			switch (response.stopReason) {
 				case "cancelled":
@@ -949,6 +1106,9 @@ export class AntigravityRuntime {
 				default:
 					activeWriter.done("stop");
 			}
+			// Compute after done() because done() may finalize an empty content array into a single empty text block.
+			binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
+			if (!hasUnadoptedSteer(binding)) this.persistBinding(binding);
 		} catch (error) {
 			binding.writer?.fail(error, isAbort(error));
 			if (isAbort(error) || binding.abortRequested) abortTurn(binding);
@@ -959,10 +1119,11 @@ export class AntigravityRuntime {
 			throw error;
 		} finally {
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
+			const pendingSteer = hasUnadoptedSteer(binding);
 			// Antigravity abandons an MCP call after 3 minutes and may end the turn.
 			// A result Pi returns later then goes out as a new prompt.
-			if (persistent && options.sessionId) this.onPromptStatus?.(options.sessionId, undefined);
-			if (completeTurn) cancelPiTools(binding, "Antigravity turn ended before Pi returned the tool result");
+			if (persistent && options.sessionId && !pendingSteer) this.onPromptStatus?.(options.sessionId, undefined);
+			if (completeTurn && !pendingSteer) cancelPiTools(binding, "Antigravity turn ended before Pi returned the tool result");
 			completeTurn?.();
 			binding.turnCompletion = undefined;
 			binding.lateResults = [];
@@ -970,11 +1131,12 @@ export class AntigravityRuntime {
 			binding.abortRequested = false;
 			binding.replayingContext = false;
 			binding.writer = undefined;
+			binding.promptActive = pendingSteer;
 			release();
 			if (this.queues.get(key) === queue) this.queues.delete(key);
-			if (!persistent) {
+			if (!persistent && !pendingSteer) {
 				await this.dropBinding(key, binding, "ephemeral turn finished");
-			} else if (this.resolvedBindings.has(binding) && binding.connection.process.alive) {
+			} else if (!pendingSteer && this.resolvedBindings.has(binding) && binding.connection.process.alive) {
 				this.armIdleClose(binding);
 			}
 		}
@@ -1241,6 +1403,10 @@ export class AntigravityRuntime {
 				pendingTools: new Map(),
 				lateResults: [],
 				followUps: [],
+				promptActive: false,
+				inFlightSteers: [],
+				bufferedUpdates: [],
+				writerWaiters: [],
 				toolBatchTimer: undefined,
 				bridge,
 				toolFingerprint: piToolFingerprint(tools),
@@ -1276,6 +1442,7 @@ export class AntigravityRuntime {
 			void connection.process.exited.then((exit) => {
 				this.decide(createdBinding, "exit", { code: exit.code ?? undefined, signal: exit.signal ?? undefined });
 				clearIdleClose(createdBinding);
+				abortInFlightSteers(createdBinding);
 				cancelPermission(createdBinding);
 				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result");
 				this.resolvedBindings.delete(createdBinding);
@@ -1309,22 +1476,25 @@ export class AntigravityRuntime {
 		});
 	}
 
-	private requestPiTool(
+	private async requestPiTool(
 		binding: Binding | undefined,
 		invocation: PiToolInvocation,
 		abandoned: AbortSignal,
 	): Promise<CallToolResult> {
 		if (binding?.replayingContext) {
-			return Promise.resolve({
+			return {
 				content: [{ type: "text", text: "Context replay is still in progress; reply with OK only and do not call tools yet." }],
 				isError: true,
-			});
+			};
+		}
+		if (binding && hasUnadoptedSteer(binding)) {
+			await this.waitForSteerWriter(binding, abandoned);
 		}
 		if (!binding?.writer || binding.writer.finished || binding.permission || binding.abortRequested || abandoned.aborted) {
-			return Promise.resolve({
+			return {
 				content: [{ type: "text", text: "Pi cannot accept this tool call in the current turn" }],
 				isError: true,
-			});
+			};
 		}
 		return new Promise<CallToolResult>((resolve) => {
 			let release: (() => void) | undefined;
@@ -1369,12 +1539,15 @@ export class AntigravityRuntime {
 		});
 	}
 
-	private requestPermission(
+	private async requestPermission(
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
 	): Promise<RequestPermissionResponse> {
+		if (binding && hasUnadoptedSteer(binding)) {
+			await this.waitForSteerWriter(binding);
+		}
 		if (!binding?.writer || binding.writer.finished || binding.replayingContext || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
-			return Promise.resolve({ outcome: { outcome: "cancelled" } });
+			return { outcome: { outcome: "cancelled" } };
 		}
 		binding.turnHadTool = true;
 		// Pi runs bridged tools under its own policy; an Antigravity prompt
@@ -1429,7 +1602,10 @@ export class AntigravityRuntime {
 			void this.invalidateBinding(binding, "server changed permission mode").catch(() => undefined);
 			return;
 		}
-		if (!binding.writer) return;
+		if (!binding.writer) {
+			if (hasUnadoptedSteer(binding)) binding.bufferedUpdates.push(notification);
+			return;
+		}
 		const writer = binding.writer;
 		const replayingContext = binding.replayingContext;
 		binding.updateQueue = binding.updateQueue.then(async () => {
@@ -1512,6 +1688,7 @@ export class AntigravityRuntime {
 			this.bindings.delete(key);
 		}
 		this.resolvedBindings.delete(binding);
+		abortInFlightSteers(binding);
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
@@ -1523,7 +1700,7 @@ export class AntigravityRuntime {
 		const timer = setTimeout(() => {
 			if (binding.idleTimer !== timer) return;
 			binding.idleTimer = undefined;
-			if (!this.resolvedBindings.has(binding) || binding.turnCompletion || binding.permission || binding.pendingTools.size > 0) return;
+			if (!this.resolvedBindings.has(binding) || binding.turnCompletion || binding.permission || binding.pendingTools.size > 0 || hasUnadoptedSteer(binding)) return;
 			void this.dropBinding(binding.key, binding, "idle timeout", false).catch(() => undefined);
 		}, this.idleCloseMs);
 		timer.unref?.();
@@ -1568,6 +1745,34 @@ export class AntigravityRuntime {
 
 	private decide(binding: Binding, event: string, fields: DecisionFields = {}): void {
 		this.decisions?.write(event, { pi: binding.piSessionId ?? binding.key, acp: binding.session.sessionId, ...fields });
+	}
+
+	private async waitForSteerWriter(binding: Binding, abandoned?: AbortSignal): Promise<void> {
+		while (
+			hasUnadoptedSteer(binding) &&
+			!binding.abortRequested &&
+			!abandoned?.aborted &&
+			this.resolvedBindings.has(binding)
+		) {
+			let timedOut = false;
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					clearTimeout(timer);
+					abandoned?.removeEventListener("abort", done);
+					const index = binding.writerWaiters.indexOf(done);
+					if (index >= 0) binding.writerWaiters.splice(index, 1);
+					resolve();
+				};
+				const timer = setTimeout(() => {
+					timedOut = true;
+					done();
+				}, 5_000);
+				timer.unref?.();
+				abandoned?.addEventListener("abort", done, { once: true });
+				binding.writerWaiters.push(done);
+			});
+			if (timedOut) break;
+		}
 	}
 
 	private createConnection(options: AntigravityConnectionOptions): AntigravityAcpConnection {
@@ -1856,8 +2061,54 @@ function instructionFingerprint(context: Context): string {
 
 function abortTurn(binding: Binding): void {
 	binding.abortRequested = true;
+	abortInFlightSteers(binding);
 	cancelPermission(binding);
 	cancelPiTools(binding, "Pi turn was aborted before returning the tool result");
+}
+
+function hasUnadoptedSteer(binding: Binding): boolean {
+	return binding.inFlightSteers?.some((steer) => !steer.adopted && !steer.failed) ?? false;
+}
+
+function wakeWriterWaiters(binding: Binding): void {
+	const waiters = binding.writerWaiters?.splice(0) ?? [];
+	for (const wake of waiters) wake();
+}
+
+function abortInFlightSteers(binding: Binding): void {
+	const steers = binding.inFlightSteers?.splice(0) ?? [];
+	binding.bufferedUpdates = [];
+	binding.promptActive = false;
+	for (const steer of steers) {
+		if (!steer.adopted) steer.abortController.abort();
+	}
+	wakeWriterWaiters(binding);
+}
+
+/** Normalized match key so string and single-text-block UserMessages compare identically. */
+function steerMessageKey(message: UserMessage): string {
+	const blocks = typeof message.content === "string"
+		? [{ type: "text" as const, text: message.content }]
+		: message.content;
+	return createHash("sha256").update(canonicalJson(blocks)).digest("hex");
+}
+
+function matchInFlightSteers(
+	steers: readonly InFlightSteer[],
+	unseenMessages: Context["messages"],
+): { matched: number; extraUsers: UserMessage[] } | undefined {
+	const active = steers.filter((steer) => !steer.adopted && !steer.failed);
+	if (active.length === 0) return undefined;
+	const nonMirror = unseenMessages.filter((message) => !isNativeToolMirrorMessage(message));
+	if (nonMirror.length === 0 || nonMirror.some((message) => message.role !== "user")) return undefined;
+	const users = nonMirror as UserMessage[];
+	let matched = 0;
+	while (matched < active.length && matched < users.length) {
+		if (steerMessageKey(users[matched]!) !== active[matched]!.steerKey) break;
+		matched += 1;
+	}
+	if (matched === 0) return undefined;
+	return { matched, extraUsers: users.slice(matched) };
 }
 
 function cancelPiTools(binding: Binding, reason: string): void {
