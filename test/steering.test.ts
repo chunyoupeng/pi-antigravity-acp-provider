@@ -80,10 +80,15 @@ const textOf = (message: { content: Array<{ type: string; text?: string }> }) =>
 function inputHarness() {
 	const sendUserMessage = vi.fn<ExtensionAPI["sendUserMessage"]>();
 	let input!: (event: InputEvent, ctx: ExtensionContext) => InputEventResult | void;
+	let messageSteer!: (
+		event: { type: "message_steer"; message?: { role: "custom"; content: UserMessage["content"]; timestamp: number } },
+		ctx: ExtensionContext,
+	) => { live?: boolean } | void;
 	const agentEndHandlers: Array<(event: { messages: unknown[] }, ctx: ExtensionContext) => void> = [];
 	antigravityAcpExtension({
 		on(event: string, handler: (...args: never[]) => unknown) {
 			if (event === "input") input = handler as typeof input;
+			if (event === "message_steer") messageSteer = handler as typeof messageSteer;
 			if (event === "agent_end") agentEndHandlers.push(handler as (event: { messages: unknown[] }, ctx: ExtensionContext) => void);
 		},
 		sendUserMessage,
@@ -98,6 +103,20 @@ function inputHarness() {
 		sendUserMessage,
 		submit(event: Partial<InputEvent>, provider = PROVIDER_ID, sessionId = "s-ext") {
 			return input({ type: "input", source: "interactive", text: "next", ...event }, ctx(provider, sessionId));
+		},
+		probeMessageSteer(provider = PROVIDER_ID, sessionId = "s-ext") {
+			return messageSteer({ type: "message_steer" }, ctx(provider, sessionId));
+		},
+		dispatchMessageSteer(
+			content: UserMessage["content"],
+			provider = PROVIDER_ID,
+			sessionId = "s-ext",
+			timestamp = 42,
+		) {
+			return messageSteer(
+				{ type: "message_steer", message: { role: "custom", content, timestamp } },
+				ctx(provider, sessionId),
+			);
 		},
 		emitAgentEnd(provider = PROVIDER_ID, sessionId = "s-ext") {
 			for (const handler of agentEndHandlers) handler({ messages: [] }, ctx(provider, sessionId));
@@ -156,6 +175,31 @@ describe("ACP steering input hook", () => {
 		expect(cancelSpy).not.toHaveBeenCalled();
 		emitAgentEnd(PROVIDER_ID, "s-mine");
 		expect(cancelSpy).toHaveBeenCalledExactlyOnceWith("s-mine");
+	});
+
+	it("probes live-steer availability and steers active turns for extension custom messages", () => {
+		const canSteerSpy = vi.spyOn(AntigravityRuntime.prototype, "canSteer").mockReturnValue(true);
+		const steerSpy = vi.spyOn(AntigravityRuntime.prototype, "steer").mockReturnValue(true);
+		const { probeMessageSteer, dispatchMessageSteer } = inputHarness();
+
+		expect(probeMessageSteer("other", "s-other")).toBeUndefined();
+		expect(probeMessageSteer(PROVIDER_ID, "s-live")).toEqual({ live: true });
+		expect(canSteerSpy).toHaveBeenCalledExactlyOnceWith("s-live");
+
+		expect(dispatchMessageSteer("[Background task completed: bg-1]", "other", "s-other")).toBeUndefined();
+		expect(dispatchMessageSteer("[Background task completed: bg-1]", PROVIDER_ID, "s-live", 123)).toEqual({
+			live: true,
+		});
+		expect(steerSpy).toHaveBeenCalledExactlyOnceWith("s-live", {
+			role: "user",
+			content: [{ type: "text", text: "[Background task completed: bg-1]" }],
+			timestamp: 123,
+		});
+
+		canSteerSpy.mockReturnValue(false);
+		steerSpy.mockReturnValue(false);
+		expect(probeMessageSteer(PROVIDER_ID, "s-parked")).toBeUndefined();
+		expect(dispatchMessageSteer("[Swarm board update]", PROVIDER_ID, "s-parked")).toBeUndefined();
 	});
 });
 
@@ -268,7 +312,37 @@ describe("ACP live mid-turn steering", () => {
 		const options = { sessionId: "parked-mcp", apiKey: "test-key" };
 		const first = await drain(runtime.stream(model, { tools, messages: [user("use bridge", 1)] }, options));
 		expect(first.stopReason).toBe("toolUse");
+		expect(runtime.canSteer("parked-mcp")).toBe(false);
 		expect(runtime.steer("parked-mcp", user("mid-mcp", 2))).toBe(false);
+	});
+
+	it("reports canSteer only while a non-parked ACP prompt is active", async () => {
+		const activities: AcpToolActivity[] = [];
+		const { runtime } = setupRuntime(undefined, (activity) => activities.push(activity));
+		const options = { sessionId: "can-steer-check", apiKey: "test-key" };
+
+		expect(runtime.canSteer("can-steer-check")).toBe(false);
+		const turn1Promise = drain(runtime.stream(model, { messages: [user("steer native work", 1)] }, options));
+		await vi.waitFor(() => expect(activities.some((a) => a.toolCall.status === "in_progress")).toBe(true));
+		expect(runtime.canSteer("can-steer-check")).toBe(true);
+
+		expect(runtime.steer("can-steer-check", user("[Subagent completed: agent-1]", 2))).toBe(true);
+		const turn1 = await turn1Promise;
+		const turn2 = await drain(
+			runtime.stream(
+				model,
+				{
+					messages: [
+						user("steer native work", 1),
+						turn1,
+						{ role: "user", content: [{ type: "text", text: "[Subagent completed: agent-1]" }], timestamp: 2 },
+					],
+				},
+				options,
+			),
+		);
+		expect(textOf(turn2)).toBe("STEERED: [Subagent completed: agent-1]");
+		expect(runtime.canSteer("can-steer-check")).toBe(false);
 	});
 
 	it("rebuilds cleanly if an unadopted steer is cancelled on agent_end", async () => {

@@ -2,6 +2,7 @@ import type { UserMessage } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
+	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -38,6 +39,26 @@ import { registerToolActivity } from "./tool-activity.js";
 // Pi may start several sessions in one process; prune once.
 let historyPruned = false;
 
+interface MessageSteerEvent {
+	type: "message_steer";
+	message?: {
+		role: "custom";
+		content: UserMessage["content"];
+		timestamp: number;
+	};
+}
+
+interface MessageSteerEventResult {
+	live?: boolean;
+}
+
+type MessageSteerExtensionAPI = ExtensionAPI & {
+	on(
+		event: "message_steer",
+		handler: (event: MessageSteerEvent, ctx: ExtensionContext) => MessageSteerEventResult | void,
+	): () => void;
+};
+
 export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 	const config = loadConfig();
 	const runtime = new AntigravityRuntime(
@@ -71,6 +92,27 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 		if (ctx.model?.provider !== provider.id) return;
 		const sessionId = ctx.sessionManager?.getSessionId?.();
 		if (sessionId) runtime.cancelUnadoptedSteers(sessionId);
+	});
+
+	// Probe live-steer availability and dispatch live steers for extension custom messages
+	// queued via sendMessage(..., { triggerTurn: true, deliverAs: "steer" }).
+	(pi as MessageSteerExtensionAPI).on("message_steer", (event, ctx) => {
+		if (ctx.model?.provider !== provider.id) return;
+		const sessionId = ctx.sessionManager?.getSessionId?.();
+		if (!sessionId) return;
+		if (!event.message) {
+			return runtime.canSteer(sessionId) ? { live: true } : undefined;
+		}
+		const content: UserMessage["content"] = typeof event.message.content === "string"
+			? [{ type: "text", text: event.message.content }]
+			: event.message.content;
+		return runtime.steer(sessionId, {
+			role: "user",
+			content,
+			timestamp: event.message.timestamp,
+		})
+			? { live: true }
+			: undefined;
 	});
 
 	// sendMessage skips input hooks. Only queued messages reach this event;

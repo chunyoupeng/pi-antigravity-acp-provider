@@ -312,6 +312,11 @@ export class AntigravityRuntime {
 		}
 	}
 
+	/** Whether an active, non-parked ACP prompt can accept a live concurrent steer right now. */
+	canSteer(piSessionId: string): boolean {
+		return !this.disposed && Boolean(piSessionId) && this.findSteerableBinding(piSessionId) !== undefined;
+	}
+
 	/**
 	 * Dispatch a concurrent `session/prompt` to steer an active ACP turn in place.
 	 * Returns true if the steer was accepted (caller should let Pi queue it in `agent.steer`);
