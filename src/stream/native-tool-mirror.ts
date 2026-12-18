@@ -39,9 +39,16 @@ export interface NativeToolMirrorRecord {
 	fileChanges?: MirrorCompactDiff[];
 }
 
+export interface NativeReplayBatch {
+	text: string;
+	records: NativeToolMirrorRecord[];
+}
+
 export interface FormatNativeToolMirrorOptions {
 	maxPerToolChars?: number;
 	maxTotalChars?: number;
+	/** Spend spare replay bytes on whole tool results without displacing any other excerpts. */
+	extraBytes?: number;
 }
 
 /** True when `message` is a Pi `custom_message` mirroring Antigravity native tool results. */
@@ -76,6 +83,7 @@ export function formatNativeToolMirror(
 
 	const sections: string[] = [NATIVE_TOOL_MIRROR_HEADER];
 	let usedChars = NATIVE_TOOL_MIRROR_HEADER.length;
+	let extra = options.extraBytes ?? 0;
 
 	for (const item of finished) {
 		const { header, body } = describeToolRecord(item);
@@ -86,17 +94,19 @@ export function formatNativeToolMirror(
 			continue;
 		}
 		const remaining = maxTotal - usedChars - separatorLen - header.length - 1;
-		if (remaining < MIN_EXCERPT_CHARS) {
-			const omitted = `${header}\n[output omitted: turn mirror budget reached]`;
-			sections.push(omitted);
-			usedChars += separatorLen + omitted.length;
-			continue;
+		const excerpt = remaining < MIN_EXCERPT_CHARS
+			? "[output omitted: turn mirror budget reached]"
+			: truncateText(body, Math.min(maxPerTool, remaining));
+		usedChars += separatorLen + header.length + 1 + excerpt.length;
+		let output = excerpt;
+		if (extra > 0 && body !== excerpt) {
+			const cost = Buffer.byteLength(body) - Buffer.byteLength(excerpt);
+			if (cost <= extra) {
+				output = body;
+				extra -= cost;
+			}
 		}
-		const budget = Math.min(maxPerTool, remaining);
-		const clipped = truncateText(body, budget);
-		const section = `${header}\n${clipped}`;
-		sections.push(section);
-		usedChars += separatorLen + section.length;
+		sections.push(`${header}\n${output}`);
 	}
 
 	return sections.join("\n\n");

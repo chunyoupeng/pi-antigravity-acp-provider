@@ -55,6 +55,8 @@ export interface AntigravityPromptOptions {
 	firstEventTimeoutMs?: number;
 	/** Allow a concurrent session/prompt on the same session to steer a running turn. */
 	allowConcurrent?: boolean;
+	/** Let the runtime distinguish an acknowledged cancel from a local abort. */
+	returnCancelled?: boolean;
 }
 
 export interface AntigravityConnectionHandlers {
@@ -379,6 +381,11 @@ export class AntigravityAcpConnection {
 		return this.sessions.get(sessionId) ?? {};
 	}
 
+	/** Only cancel inference, never an outstanding tool or permission request. */
+	isGenerating(sessionId: string): boolean {
+		return this.activeWatchdog(sessionId)?.busy === false;
+	}
+
 	/** A parked Pi tool gets the bounded work-inactivity window, not an absolute deadline. */
 	holdPromptWatchdog(sessionId: string): () => void {
 		return this.activeWatchdog(sessionId)?.hold() ?? (() => undefined);
@@ -432,7 +439,7 @@ export class AntigravityAcpConnection {
 			if (signal.aborted) onAbort();
 			pending.then(
 				(value) => {
-					if (aborting) finish(() => reject(abortError()));
+					if (aborting && !(options?.returnCancelled && value.stopReason === "cancelled")) finish(() => reject(abortError()));
 					else finish(() => resolve(value));
 				},
 				(error: unknown) => finish(() => reject(aborting ? abortError() : error)),

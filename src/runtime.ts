@@ -42,7 +42,8 @@ const SESSION_NEW_ATTEMPTS = 2;
 import { DecisionLog, type DecisionFields } from "./acp/decision-log.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { AcpSessionStore } from "./acp/session-store.js";
-import { contextUsageInUse, transcriptCheckpoints, type TranscriptContextUsage } from "./acp/transcript-usage.js";
+import { StreamRetries } from "./acp/stream-retries.js";
+import { contextUsageInUse, HARNESS_BYTES_PER_TOKEN, transcriptCheckpoints, type TranscriptContextUsage } from "./acp/transcript-usage.js";
 import { sessionModels, sessionModes, type AcpModelInfo, type AcpNewSessionResponse, type SessionState } from "./acp/session-state.js";
 import {
 	MANAGED_AUTH_MARKER,
@@ -62,8 +63,8 @@ import {
 } from "./mcp/bridge.js";
 import type { PermissionMode } from "./config.js";
 import { MAX_TEXT_RESULT_BYTES, resolveAcpModelId, resolveAcpThinking } from "./models.js";
-import { type PromptParts, buildPromptParts, currentSystemInstructions } from "./stream/context.js";
-import { isNativeToolMirrorMessage } from "./stream/native-tool-mirror.js";
+import { type PromptParts, CHUNKED_WRITE_RULE, buildPromptParts, currentSystemInstructions } from "./stream/context.js";
+import { isNativeToolMirrorMessage, type NativeReplayBatch } from "./stream/native-tool-mirror.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { contextUsage, usageFromPrompt, withContextUsage } from "./stream/usage.js";
 import { RuntimeMetrics } from "./status.js";
@@ -111,6 +112,7 @@ interface LateResult {
 /** A concurrent session/prompt sent mid-turn to steer a running ACP turn. */
 interface InFlightSteer {
 	steerKey: string;
+	prompt: ContentBlock[];
 	abortController: AbortController;
 	promise: Promise<PromptResponse>;
 	failed: boolean;
@@ -154,6 +156,8 @@ interface Binding {
 	omittedTools: ToolOmission[];
 	toolTracker: AcpToolTracker;
 	turnHadTool: boolean;
+	/** A live steer changes the Pi writer, not agy's generator or its retry budget. */
+	streamRetries?: StreamRetries | undefined;
 	updateQueue: Promise<void>;
 	turnCompletion: Promise<void> | undefined;
 	abortRequested: boolean;
@@ -226,7 +230,8 @@ export interface RuntimeSnapshot {
 export type AntigravityConnectionFactory = (options: AntigravityConnectionOptions) => AntigravityAcpConnection;
 
 export class AntigravityRuntime {
-	onPromptStatus?: (sessionId: string, phase: PromptWait | "reconnecting" | "restoring" | undefined) => void;
+	nativeReplay?: (sessionId: string) => ReadonlyMap<number, NativeReplayBatch> | undefined;
+	onPromptStatus?: (sessionId: string, phase: PromptWait | "reconnecting" | "restoring" | "retrying" | "resuming" | undefined) => void;
 	private readonly bindings = new Map<string, Promise<Binding>>();
 	private readonly resolvedBindings = new Set<Binding>();
 	private disposed = false;
@@ -335,6 +340,7 @@ export class AntigravityRuntime {
 		const abortController = new AbortController();
 		const steer: InFlightSteer = {
 			steerKey: steerMessageKey(message),
+			prompt,
 			abortController,
 			promise: undefined as unknown as Promise<PromptResponse>,
 			failed: false,
@@ -353,7 +359,7 @@ export class AntigravityRuntime {
 					inFlight: binding.inFlightSteers.length,
 				});
 				binding.connection
-					.prompt({ sessionId: binding.session.sessionId, prompt }, abortController.signal, { allowConcurrent: true })
+					.prompt({ sessionId: binding.session.sessionId, prompt }, abortController.signal, { allowConcurrent: true, returnCancelled: true })
 					.then(resolve, reject);
 			});
 		});
@@ -879,11 +885,18 @@ export class AntigravityRuntime {
 				}
 			}
 
+			const rebuild = (history: Context) => {
+				const batches = options.sessionId && history.messages.some(isNativeToolMirrorMessage)
+					? this.nativeReplay?.(options.sessionId)
+					: undefined;
+				const bytes = Math.floor((model.contextWindow - model.maxTokens) * HARNESS_BYTES_PER_TOKEN);
+				return buildPromptParts(history, true, 0, batches?.size ? { batches, bytes } : undefined);
+			};
 			const effectiveFresh = binding.messageCount === 0;
 			let parts = adoptedSteer
 				? { warmupPrompts: [], prompt: [], messageCount: context.messages.length }
 				: adaptPromptToCapabilities(
-					buildPromptParts(context, effectiveFresh, effectiveFresh ? 0 : unseenStart),
+					effectiveFresh ? rebuild(context) : buildPromptParts(context, false, unseenStart),
 					binding.initialize,
 				);
 			await this.modeChanges;
@@ -916,6 +929,7 @@ export class AntigravityRuntime {
 			if (!adoptedSteer) {
 				binding.toolTracker.clear();
 				binding.turnHadTool = false;
+				binding.streamRetries = undefined;
 			}
 			binding.lateResults = [];
 			if (extraSteerFollowUps.length > 0) binding.followUps.push(...extraSteerFollowUps);
@@ -988,7 +1002,7 @@ export class AntigravityRuntime {
 				activeWriter.resetOutputTracking();
 				attachWriter(binding, activeWriter);
 				parts = adaptPromptToCapabilities(
-					buildPromptParts(retryContext, true, 0),
+					rebuild(retryContext),
 					binding.initialize,
 				);
 				await this.modeChanges;
@@ -1030,7 +1044,30 @@ export class AntigravityRuntime {
 			let response: PromptResponse;
 			for (;;) {
 				try {
-					response = await pendingPrompt();
+					const result = await this.watchPrompt(binding, pendingPrompt);
+					if (!result) {
+						await binding.updateQueue;
+						if (binding.abortRequested || options.signal?.aborted) throw abortError();
+						if (!binding.streamRetries?.interrupted || binding.streamRetries.resumed || binding.pendingTools.size || binding.permission) {
+							binding.needsReconstruction = true;
+							throw new AntigravityAcpError("protocol", "Repeated ACP stream interruptions. Check completed work before continuing or switch models.");
+						}
+						binding.streamRetries.resumed = true;
+						binding.streamRetries.reset();
+						binding.pendingErrorChunk = undefined;
+						binding.writer?.endBlock();
+						binding.promptActive = true;
+						if (binding.piSessionId) this.onPromptStatus?.(binding.piSessionId, "resuming");
+						// A steer can be accepted by ACP but still queued behind the interrupted generation.
+						const prompt: ContentBlock[] = [
+							...(adoptedSteer?.prompt ?? []),
+							{ type: "text", text: "The output stream was interrupted. Continue the latest user request in this session only. Verify existing progress first; never repeat completed actions. If the outcome of a side effect is unclear, stop and ask. Keep responses short. " + CHUNKED_WRITE_RULE },
+						];
+						this.decide(binding, "stream_resume");
+						pendingPrompt = () => binding.connection.prompt({ sessionId: binding.session.sessionId, prompt }, options.signal, { returnCancelled: true });
+						continue;
+					}
+					response = result;
 				} catch (error) {
 					await binding.updateQueue;
 					if (!isPromptFirstEventTimeout(error)) throw error;
@@ -1083,7 +1120,17 @@ export class AntigravityRuntime {
 			}
 			if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 			const activeWriter = binding.writer ?? writer;
-			if (binding.abortRequested) throw abortError();
+			if (binding.abortRequested) {
+				if (response.stopReason === "cancelled" && !binding.needsReconstruction && binding.connection.process.alive) {
+					// agy retained the user input. Only reuse it if Pi keeps this exact history prefix.
+					activeWriter.fail(abortError(), true);
+					binding.messageCount = binding.pendingContextCount;
+					binding.historyFingerprint = binding.pendingContextFingerprint;
+					binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
+					this.decide(binding, "cancel_ack", { messageCount: binding.messageCount });
+				}
+				throw abortError();
+			}
 			const reported = usageFromPrompt(response);
 			const remainingReportedOutput = Math.max(0, reported.output - binding.turnOutputOffset);
 			const turnOutput = Math.max(activeWriter.cumulativeOutputTokens, remainingReportedOutput);
@@ -1147,6 +1194,42 @@ export class AntigravityRuntime {
 		}
 	}
 
+	/** Only an acknowledged, provider-initiated cancel can trigger same-session continuation. */
+	private async watchPrompt(binding: Binding, send: () => Promise<PromptResponse>): Promise<PromptResponse | undefined> {
+		const { connection, session: { sessionId } } = binding;
+		const file = connection.process.acpLogPath;
+		if (!file) return send();
+		let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+		const retries = binding.streamRetries ??= new StreamRetries(file);
+		const onRetry = (attempt: number, cancel: boolean) => {
+			if (cancelTimer) return;
+			this.decide(binding, "stream_eof", { attempt, cancel });
+			if (!cancel) {
+				if (binding.piSessionId) this.onPromptStatus?.(binding.piSessionId, "retrying");
+				return;
+			}
+			binding.promptActive = false;
+			cancelTimer = setTimeout(() => void connection.close(), 1_500);
+			void connection.cancel(sessionId).catch(() => void connection.close());
+		};
+		const timer = setInterval(() => {
+			if (!binding.promptActive || binding.abortRequested || hasUnadoptedSteer(binding)) return;
+			if (binding.replayingContext || binding.pendingTools.size || binding.permission || !connection.isGenerating(sessionId)) {
+				retries.reset();
+				return;
+			}
+			retries.poll(onRetry);
+		}, 500);
+		timer.unref();
+		try {
+			const response = await send();
+			return cancelTimer && response.stopReason === "cancelled" ? undefined : response;
+		} finally {
+			clearTimeout(cancelTimer);
+			clearInterval(timer);
+		}
+	}
+
 	private async sendBatchedPrompt(
 		binding: Binding,
 		parts: PromptParts,
@@ -1193,7 +1276,7 @@ export class AntigravityRuntime {
 		return binding.connection.prompt(
 			{ sessionId: binding.session.sessionId, prompt: parts.prompt },
 			signal,
-			meta.firstEventTimeoutMs !== undefined ? { firstEventTimeoutMs: meta.firstEventTimeoutMs } : undefined,
+			{ returnCancelled: true, ...(meta.firstEventTimeoutMs !== undefined ? { firstEventTimeoutMs: meta.firstEventTimeoutMs } : {}) },
 		);
 	}
 
@@ -1505,6 +1588,7 @@ export class AntigravityRuntime {
 			let release: (() => void) | undefined;
 			try {
 				binding.turnHadTool = true;
+				binding.streamRetries?.reset();
 				release = binding.connection.holdPromptWatchdog(binding.session.sessionId);
 				const held = release;
 				const handoff = setTimeout(() => abandon(handoffResult()), this.toolHandoffMs);
@@ -1664,6 +1748,10 @@ export class AntigravityRuntime {
 					}
 				} else if (activity.type === "tool") {
 					binding.turnHadTool = true;
+					if (binding.streamRetries?.interrupted) {
+						if (binding.piSessionId) this.onPromptStatus?.(binding.piSessionId, undefined);
+					}
+					binding.streamRetries?.reset();
 					const toolCall = binding.toolTracker.apply(activity.update);
 					if (!replayingContext) writer.endBlock();
 					if (replayingContext || binding.bridge?.reports(toolCall.title, toolCall._meta)) continue;
@@ -2065,6 +2153,10 @@ function instructionFingerprint(context: Context): string {
 }
 
 function abortTurn(binding: Binding): void {
+	if (!binding.abortRequested && (!binding.promptActive || binding.replayingContext || binding.permission ||
+		binding.pendingTools.size || hasUnadoptedSteer(binding) || !binding.connection.isGenerating(binding.session.sessionId))) {
+		binding.needsReconstruction = true;
+	}
 	binding.abortRequested = true;
 	abortInFlightSteers(binding);
 	cancelPermission(binding);

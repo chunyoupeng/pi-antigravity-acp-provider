@@ -249,6 +249,17 @@ for await (const line of rl) {
 			continue;
 		}
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		if (scenario?.startsWith("stream-eof") && text !== "native stuck") {
+			if (hangingPromptId !== undefined) send({ jsonrpc: "2.0", id: hangingPromptId, result: { stopReason: "end_turn" } });
+			if (scenario !== "stream-eof-loop" && text.includes("The output stream was interrupted")) {
+				reply(params.sessionId, id, "RESUMED");
+				continue;
+			}
+			hangingPromptId = id;
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial " } } } });
+			continue;
+		}
 		if (steerableTurn) {
 			if (scenario === "reject-concurrent-prompt") {
 				send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Prompt already running" } });

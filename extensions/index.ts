@@ -34,7 +34,7 @@ import { AcpSessionStore } from "../src/acp/session-store.js";
 import { runSetupWizard } from "../src/wizard.js";
 import { fetchUsage, formatUsage } from "../src/usage.js";
 import { registerPostDreamLifecycle } from "./post-dream.js";
-import { registerToolActivity } from "./tool-activity.js";
+import { nativeReplayBatches, registerToolActivity } from "./tool-activity.js";
 
 // Pi may start several sessions in one process; prune once.
 let historyPruned = false;
@@ -296,10 +296,15 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("antigravity-acp", commandDefinition);
 
 	pi.on("session_start", async (event, ctx) => {
+		runtime.nativeReplay = (sessionId) => sessionId === ctx.sessionManager.getSessionId()
+			? nativeReplayBatches(ctx.sessionManager.getBranch())
+			: undefined;
 		const messages = {
 			initial: "ACP 已等待首次响应 30 秒",
 			stream: "ACP 已有 60 秒无新输出，仍在等待响应",
 			work: "ACP 已等待工具或权限响应 60 秒",
+			retrying: "ACP 输出流中断，agy 正在重试…",
+			resuming: "ACP 连续断流，正在从已完成的步骤继续…",
 			reconnecting: "ACP 正在重新连接…",
 			restoring: "ACP 正在恢复上下文…",
 		};

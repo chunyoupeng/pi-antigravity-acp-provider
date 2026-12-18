@@ -63,6 +63,10 @@ export class PromptWatchdog {
 		for (const toolId of toolIds) this.tools.add(toolId);
 	}
 
+	get busy(): boolean {
+		return this.holds > 0 || this.permissions > 0 || this.tools.size > 0;
+	}
+
 	arm(): void {
 		this.activity?.stop();
 		this.clearWait();
@@ -70,7 +74,7 @@ export class PromptWatchdog {
 		if (this.stallAbortTimer) clearTimeout(this.stallAbortTimer);
 		this.timer = this.stallAbortTimer = undefined;
 		if (this.disposed || this.fired) return;
-		const busy = this.holds > 0 || this.permissions > 0 || this.tools.size > 0;
+		const busy = this.busy;
 		const duration = busy ? this.workIdleMs : this.idleMs;
 		this.timer = setTimeout(() => {
 			this.timer = undefined;

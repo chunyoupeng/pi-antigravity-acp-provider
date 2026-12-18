@@ -3,16 +3,14 @@ import { getCurrentSystemPrompt, type Context, type Message } from "@earendil-wo
 
 import { wellFormedString } from "../acp/bounded-stream.js";
 import { AntigravityAcpError } from "../acp/errors.js";
-import { isNativeToolMirrorMessage, stripNativeToolMirrorHeader } from "./native-tool-mirror.js";
+import { formatNativeToolMirror, isNativeToolMirrorMessage, stripNativeToolMirrorHeader, type NativeReplayBatch } from "./native-tool-mirror.js";
 
 /** Antigravity keeps about the first 192 KB of one user input and cuts the
  * rest, for the model too (measured 2026-10-17, server 1.4.0: a 400k-character
  * rebuild reached the model as 68k tokens, its newest results gone). Each ACP
  * prompt stays below that, with room for the harness's own wrapper. */
 export const MAX_PROMPT_BYTES = 160 * 1024;
-/** Maximum ACP prompts (silent replay batches + active turn) used to rebuild a
- * session. Capped at 4 (at most 3 warmup batches) to keep recovery lean and avoid
- * rapid synthetic replay bursts. */
+/** Default replay cap. Restoring original tool output can use more slots within the model budget. */
 export const MAX_REPLAY_BATCHES = 4;
 /** Minimum history bytes worth placing into a shared instructions/request slot. */
 const MIN_HISTORY_BYTES = 16 * 1024;
@@ -49,8 +47,14 @@ export interface PromptParts {
 	messageCount: number;
 }
 
+interface NativeReplay {
+	batches: ReadonlyMap<number, NativeReplayBatch>;
+	bytes: number;
+}
+
 interface HistoryEntry {
 	label: string;
+	mirrorTime?: number;
 	body?: string;
 	/** Active tool-loop identities survive even when their bodies cannot. */
 	pinned?: boolean;
@@ -69,6 +73,7 @@ export function buildPromptParts(
 	context: Context,
 	fresh: boolean,
 	unseenStart?: number,
+	replay?: NativeReplay,
 ): PromptParts {
 	const latestIndex = findLatestUserIndex(context.messages);
 	if (latestIndex < 0) throw new AntigravityAcpError("invalid_input", "No user message to send to Antigravity ACP");
@@ -119,6 +124,7 @@ export function buildPromptParts(
 			: [];
 
 	return buildBatchedPrompts({
+		replay: fresh ? replay : undefined,
 		instructionsSection,
 		heading: fresh ? HISTORY_HEADING : DELTA_HEADING,
 		primaryKind: fresh ? "context" : "external-delta",
@@ -133,7 +139,10 @@ export const NATIVE_READ_EXAMINE_RULE =
 	"- Use read_file to examine files and images instead of cat or sed.";
 export const NATIVE_READ_FALLBACK_RULE =
 	"- Use read_file to examine files and images.";
+export const CHUNKED_WRITE_RULE =
+	"For large files, persist one small section per tool call (at most ~1,500 output tokens). Start new files with a short skeleton, then use targeted edits. Wait for each result before generating the next section; never batch sections into one call.";
 export const ANTIGRAVITY_TOOL_EFFICIENCY_RULES = [
+	`- ${CHUNKED_WRITE_RULE}`,
 	"- `run_command` always starts in the initial session directory even after `mcp_switch_workspace` updates `<cwd>`; prefer absolute paths (e.g. `ls /abs/path`, `grep ... /abs/path`, `git -C /abs/path ...`, or explicit `cd /abs/path && ...` when a command requires a target cwd) instead of assuming relative paths follow `<cwd>`.",
 	"- Keep run_command and MCP outputs under ~10 KB (filter paths, use head) to avoid truncation and an extra read_file round-trip.",
 	"- Minimize separate mcp_* calls; batch multiple MCP tool operations in one mcp_codemode call when available.",
@@ -248,6 +257,7 @@ function contextResource(kind: string, text: string): ContentBlock {
 }
 
 interface BatchPlanInput {
+	replay?: NativeReplay | undefined;
 	instructionsSection: string | undefined;
 	heading: string;
 	primaryKind: string;
@@ -293,19 +303,21 @@ function buildBatchedPrompts(input: BatchPlanInput): PromptParts {
 		};
 	}
 
+	const { replay } = input;
+	const maxBatches = replay ? Math.max(MAX_REPLAY_BATCHES, Math.floor(replay.bytes / MAX_PROMPT_BYTES)) : MAX_REPLAY_BATCHES;
 	const fullItems = entries.map(toFullItem);
 	const fullHistory = [heading, ...fullItems.map(renderItem)].join(ENTRY_SEPARATOR);
 	const fullResource = instructionsSection
 		? `${instructionsSection}${SECTION_SEPARATOR}${fullHistory}`
 		: fullHistory;
-	if (utf8Bytes(fullResource) + requestBytes <= MAX_PROMPT_BYTES) {
+	if (!replay && utf8Bytes(fullResource) + requestBytes <= MAX_PROMPT_BYTES) {
 		const prompt: ContentBlock[] = [contextResource(primaryKind, fullResource), ...request];
 		return { warmupPrompts: [], prompt, messageCount };
 	}
 
-	const ackMaxBytes = utf8Bytes(replayAckPrompt(MAX_REPLAY_BATCHES, MAX_REPLAY_BATCHES));
+	const ackMaxBytes = utf8Bytes(replayAckPrompt(maxBatches, maxBatches));
 	const warmupResourceLimit = MAX_PROMPT_BYTES - ackMaxBytes;
-	const headingMaxBytes = utf8Bytes(batchHeading(heading, MAX_REPLAY_BATCHES, MAX_REPLAY_BATCHES)) + ENTRY_SEPARATOR.length;
+	const headingMaxBytes = utf8Bytes(batchHeading(heading, maxBatches, maxBatches)) + ENTRY_SEPARATOR.length;
 	const warmupEntryRoom = warmupResourceLimit - headingMaxBytes;
 
 	const instructionsPrefixBytes = instructionsSection
@@ -319,7 +331,7 @@ function buildBatchedPrompts(input: BatchPlanInput): PromptParts {
 	const finalEntryRoom = finalResourceLimit - headingMaxBytes;
 	const hasFinalHistorySlot = request.length > 0 && finalEntryRoom >= MIN_HISTORY_BYTES;
 
-	const maxWarmupHistorySlots = MAX_REPLAY_BATCHES - 1 - (instructionsDedicated ? 1 : 0);
+	const maxWarmupHistorySlots = maxBatches - 1 - (instructionsDedicated ? 1 : 0);
 	const slotRooms: number[] = [];
 	for (let index = 0; index < maxWarmupHistorySlots; index++) {
 		slotRooms.push(index === 0 ? firstWarmupEntryRoom : warmupEntryRoom);
@@ -334,6 +346,7 @@ function buildBatchedPrompts(input: BatchPlanInput): PromptParts {
 
 	const attempt = (items: RenderedItem[], prefixTruncated: boolean): PackedPlan =>
 		packHistoryPlan({
+			maxBatches,
 			items,
 			prefixTruncated,
 			instructionsSection,
@@ -347,6 +360,32 @@ function buildBatchedPrompts(input: BatchPlanInput): PromptParts {
 		});
 
 	let chosen = attempt(fullItems, false);
+	// Restore newest evidence first, only if the original history still fits unchanged.
+	if (replay && chosen.fits) {
+		let spare = Math.min(replay.bytes, maxBatches * MAX_PROMPT_BYTES) - utf8Bytes(fullResource) - requestBytes;
+		for (let i = entries.length - 1; i >= 0 && spare > 0; i--) {
+			const entry = entries[i]!;
+			if (entry.mirrorTime === undefined) continue;
+			const batch = replay.batches.get(entry.mirrorTime);
+			if (!batch || stripNativeToolMirrorHeader(batch.text) !== entry.body) continue;
+			const text = formatNativeToolMirror(batch.records, { extraBytes: spare });
+			if (!text || text === batch.text) continue;
+			const previous = fullItems[i]!;
+			fullItems[i] = toFullItem({ ...entry, body: stripNativeToolMirrorHeader(text) });
+			const expanded = attempt(fullItems, false);
+			if (expanded.fits) {
+				chosen = expanded;
+				spare -= utf8Bytes(text) - utf8Bytes(batch.text);
+			} else {
+				fullItems[i] = previous;
+			}
+		}
+		// A shared instructions/history slot can travel with the active request if it still fits.
+		const single = chosen.warmupResources[0];
+		if (single && chosen.warmupResources.length === 1 && !chosen.finalResource && utf8Bytes(single) + requestBytes <= MAX_PROMPT_BYTES) {
+			return { warmupPrompts: [], prompt: [contextResource(primaryKind, single), ...request], messageCount };
+		}
+	}
 	if (!chosen.fits) {
 		const maxBudget = slotRooms.reduce((sum, room) => sum + room, 0);
 		const guaranteedSingleSlotBudget = Math.max(
@@ -404,6 +443,7 @@ function buildBatchedPrompts(input: BatchPlanInput): PromptParts {
 }
 
 interface PackHistoryPlanOptions {
+	maxBatches: number;
 	items: RenderedItem[];
 	prefixTruncated: boolean;
 	instructionsSection: string | undefined;
@@ -567,8 +607,8 @@ function packHistoryPlan(options: PackHistoryPlanOptions): PackedPlan {
 
 	const dedicatedInstructionCount = instructionsSection && !slot0SharedInstructions ? 1 : 0;
 	const totalPrompts = dedicatedInstructionCount + warmupHistoryBatches.length + 1;
-	if (totalPrompts > MAX_REPLAY_BATCHES || overflowBytes > 0) {
-		const maxHistorySlots = MAX_REPLAY_BATCHES - 1 - dedicatedInstructionCount + (hasFinalHistorySlot ? 1 : 0);
+	if (totalPrompts > options.maxBatches || overflowBytes > 0) {
+		const maxHistorySlots = slotRooms.length;
 		for (let index = maxHistorySlots; index < historyBatches.length; index++) {
 			if (index >= 0) overflowBytes += joinedBytes(historyBatches[index]!) + ENTRY_SEPARATOR.length;
 		}
@@ -808,7 +848,7 @@ function formatMessage(message: Message): HistoryEntry[] {
 	if (message.role === "user") {
 		const text = contentText(message.content);
 		if (isNativeToolMirrorMessage(message)) {
-			return [{ label: "## Native tool activity (Antigravity)", body: stripNativeToolMirrorHeader(text), toolResult: true }];
+			return [{ label: "## Native tool activity (Antigravity)", body: stripNativeToolMirrorHeader(text), mirrorTime: message.timestamp, toolResult: true }];
 		}
 		return [{ label: "## User", body: text, user: true }];
 	}

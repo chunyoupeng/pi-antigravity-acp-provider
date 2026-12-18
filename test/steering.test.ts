@@ -43,11 +43,13 @@ function setupRuntime(scenario?: string, onToolActivity?: (activity: AcpToolActi
 	roots.push(root);
 	const log = path.join(root, "calls.jsonl");
 	fs.writeFileSync(log, "");
+	const acpLogPath = path.join(root, "agy.log");
 	const runtime = new AntigravityRuntime(
 		(options) =>
 			new AntigravityAcpConnection({
 				...options,
 				command: process.execPath,
+				...(scenario?.startsWith("stream-eof") ? { acpLogPath } : {}),
 				args: [fakeAgent, ...(scenario ? [scenario] : [])],
 				env: { ...process.env, FAKE_AGENT_LOG_FILE: log },
 			}),
@@ -62,7 +64,7 @@ function setupRuntime(scenario?: string, onToolActivity?: (activity: AcpToolActi
 			.split("\n")
 			.filter(Boolean)
 			.map((line) => JSON.parse(line) as { method: string; prompt?: unknown });
-	return { runtime, entries };
+	return { runtime, entries, acpLogPath };
 }
 
 async function drain(writer: PiEventWriter) {
@@ -200,6 +202,64 @@ describe("ACP steering input hook", () => {
 		steerSpy.mockReturnValue(false);
 		expect(probeMessageSteer(PROVIDER_ID, "s-parked")).toBeUndefined();
 		expect(dispatchMessageSteer("[Swarm board update]", PROVIDER_ID, "s-parked")).toBeUndefined();
+	});
+});
+
+describe("agy stream interruption", () => {
+	const options = { sessionId: "stream", apiKey: "test-key" };
+	const eof = (attempt: number) =>
+		`I1218 11:15:49.839349    4353 machine_generate.go:598] Run: attempt ${attempt} failed (stream reading error: unexpected EOF), retrying in 4s\n`;
+
+	it("survives a live steer between EOFs and resumes without replaying the original task", async () => {
+		const { runtime, entries, acpLogPath } = setupRuntime("stream-eof");
+		fs.writeFileSync(acpLogPath, eof(1) + eof(2));
+		const status = vi.fn();
+		runtime.onPromptStatus = status;
+		const original = user("original task");
+		const first = drain(runtime.stream(model, { messages: [original] }, options));
+		await vi.waitFor(() => expect(entries().at(-1)?.method).toBe("session/prompt"));
+		fs.appendFileSync(acpLogPath, eof(1));
+		await vi.waitFor(() => expect(status).toHaveBeenCalledWith("stream", "retrying"), { timeout: 2000 });
+		const steer = user("split the file", 2);
+		expect(runtime.steer("stream", steer)).toBe(true);
+		const second = drain(runtime.stream(model, { messages: [original, await first, steer] }, options));
+		await vi.waitFor(() => expect(entries().filter(e => e.method === "session/prompt")).toHaveLength(2));
+		fs.appendFileSync(acpLogPath, eof(2));
+		const result = await second;
+		expect(result.stopReason).toBe("stop");
+		expect(textOf(result)).toContain("RESUMED");
+		expect(status).toHaveBeenCalledWith("stream", "resuming");
+		expect(entries().filter(e => e.method === "session/new")).toHaveLength(1);
+		const prompts = entries().filter(e => e.method === "session/prompt");
+		expect(prompts).toHaveLength(3);
+		const resume = JSON.stringify(prompts[2]?.prompt);
+		expect(resume).toContain("split the file");
+		expect(resume).toContain("one small section per tool call");
+		expect(resume).not.toContain("original task");
+	});
+
+	it("bounds recovery even when the continuation also breaks", async () => {
+		const { runtime, entries, acpLogPath } = setupRuntime("stream-eof-loop");
+		const result = drain(runtime.stream(model, { messages: [user("start")] }, options));
+		for (const count of [1, 2]) {
+			await vi.waitFor(() => expect(entries().filter(e => e.method === "session/prompt")).toHaveLength(count), { timeout: 2000 });
+			fs.appendFileSync(acpLogPath, eof(1) + eof(2));
+		}
+		expect((await result).errorMessage).toContain("switch models");
+		expect(entries().filter(e => e.method === "session/prompt")).toHaveLength(2);
+	});
+
+	it("does not cancel an active native tool or resume after Esc", async () => {
+		const activities: AcpToolActivity[] = [];
+		const { runtime, entries, acpLogPath } = setupRuntime("stream-eof", a => activities.push(a));
+		const abort = new AbortController();
+		const result = drain(runtime.stream(model, { messages: [user("native stuck")] }, { ...options, signal: abort.signal }));
+		await vi.waitFor(() => expect(activities.length).toBeGreaterThan(0));
+		fs.appendFileSync(acpLogPath, eof(1) + eof(2));
+		await new Promise(resolve => setTimeout(resolve, 650));
+		abort.abort();
+		expect((await result).stopReason).toBe("aborted");
+		expect(entries().filter(e => e.method === "session/prompt")).toHaveLength(1);
 	});
 });
 

@@ -9,6 +9,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 	type KeybindingHints,
+	type SessionEntry,
 	type Theme,
 	type ToolRenderers,
 	renderDiff,
@@ -17,7 +18,7 @@ import { type Component, Image, Text, type TuiMouseEvent, stripTerminalSequences
 import { structuredPatch } from "diff";
 
 import type { AcpToolActivity } from "../src/acp/events.js";
-import { formatNativeToolMirror, NATIVE_TOOL_MIRROR_TYPE } from "../src/stream/native-tool-mirror.js";
+import { formatNativeToolMirror, NATIVE_TOOL_MIRROR_TYPE, type NativeReplayBatch } from "../src/stream/native-tool-mirror.js";
 import { captureWorkspaceBaseline, collectWorkspaceChanges, type WorkspaceBaseline } from "./workspace-changes.js";
 
 export const TOOL_ACTIVITY_ENTRY = "antigravity-acp-tool-activity";
@@ -50,6 +51,27 @@ export interface ToolActivityEntry extends AcpToolActivity {
 	 * Pi message, so `message_end` cannot separate read groups; restore uses this flag instead.
 	 */
 	groupStart?: boolean;
+}
+
+/** Reproduce each compact mirror before trusting its source rows. Legacy mirrors have no row IDs. */
+export function nativeReplayBatches(branch: readonly SessionEntry[]): Map<number, NativeReplayBatch> {
+	const batches = new Map<number, NativeReplayBatch>();
+	const pending = new Map<string, ToolActivityEntry>();
+	const emitted = new Set<string>();
+	for (const entry of branch) {
+		if (entry.type === "custom" && entry.customType === TOOL_ACTIVITY_ENTRY) {
+			const row = entry.data as ToolActivityEntry | undefined;
+			if (row?.rowId && !emitted.has(row.rowId) && isFinished(row)) pending.set(row.rowId, row);
+		}
+		if (entry.type !== "custom_message" || entry.customType !== NATIVE_TOOL_MIRROR_TYPE) continue;
+		const records = [...pending.values()];
+		for (const id of pending.keys()) emitted.add(id);
+		pending.clear();
+		if (typeof entry.content === "string" && formatNativeToolMirror(records) === entry.content) {
+			batches.set(Date.parse(entry.timestamp), { text: entry.content, records });
+		}
+	}
+	return batches;
 }
 
 /**

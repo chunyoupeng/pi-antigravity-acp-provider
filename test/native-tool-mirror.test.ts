@@ -4,7 +4,7 @@ import { normalizeContext, type Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 
-import { registerToolActivity } from "../extensions/tool-activity.js";
+import { nativeReplayBatches, registerToolActivity, TOOL_ACTIVITY_ENTRY } from "../extensions/tool-activity.js";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import type { AcpToolActivity } from "../src/acp/events.js";
 import { AntigravityRuntime } from "../src/runtime.js";
@@ -252,6 +252,45 @@ describe("tool-activity mirroring lifecycle", () => {
 });
 
 describe("context replay and warm session skipping for mirrored native tools", () => {
+	it("restores only verified active-branch results on fresh replay within spare bytes", () => {
+		const timestamp = "2026-01-01T00:00:00Z";
+		const rows = Array.from({ length: 10 }, (_, i) => ({
+			rowId: String(i), toolCall: {
+				toolCallId: String(i), kind: "read" as const, status: "completed" as const,
+				rawInput: { Path: "sample.ts" }, rawOutput: "数".repeat(24_000) + "TAIL_" + i,
+			},
+		}));
+		const compact = formatNativeToolMirror(rows)!;
+		expect(compact).toContain("output omitted");
+		const batch = {
+			type: "custom_message" as const, customType: NATIVE_TOOL_MIRROR_TYPE, content: compact,
+			id: "mirror", parentId: "9", timestamp, display: false,
+		};
+		const activities = rows.map((data, i) => ({
+			type: "custom" as const, customType: TOOL_ACTIVITY_ENTRY, data, timestamp,
+			id: String(i), parentId: i ? String(i - 1) : null,
+		}));
+		const batches = nativeReplayBatches([...activities, batch]);
+		expect(batches.size).toBe(1);
+		expect(nativeReplayBatches([...activities.slice(1), batch]).size).toBe(0);
+		const mirror = { role: "user" as const, content: compact, timestamp: Date.parse(timestamp) };
+		const context = { messages: [mirror, { role: "user" as const, content: "next", timestamp: 2 }] };
+		const replay = { batches, bytes: 960 * 1024 };
+		const fresh = buildPromptParts(context, true, 0, replay);
+		const text = JSON.stringify(fresh);
+		expect(fresh.warmupPrompts.length).toBeGreaterThanOrEqual(4);
+		expect(text).toContain("TAIL_0");
+		expect(text).toContain("TAIL_9");
+		expect(text).not.toContain("output omitted");
+		expect(text).not.toContain("[truncated older context]");
+		expect(JSON.stringify(buildPromptParts(context, false, 0, replay))).not.toContain("TAIL_");
+		const minimal = buildPromptParts({ ...context, systemPrompt: "rules" }, true, 0, { batches, bytes: 1024 });
+		expect(minimal.warmupPrompts).toHaveLength(0);
+		expect(JSON.stringify(minimal)).not.toContain("TAIL_");
+		mirror.content += "edited";
+		expect(JSON.stringify(buildPromptParts(context, true, 0, replay))).not.toContain("TAIL_");
+	});
+
 	it("formats mirrored native tool messages under a dedicated tool heading and never mistakes them for the latest user request", () => {
 		const parts = buildPromptParts(
 			{

@@ -242,6 +242,7 @@ describe("prompt context", () => {
 		expect(text).toContain(NATIVE_READ_EXAMINE_RULE);
 		expect(text).toContain("- Use edit_file for targeted changes.");
 		expect(text).toContain("- Use write_file only for new files or complete rewrites.");
+		expect(text).toContain("persist one small section per tool call");
 		expect(text).toContain("- Use mcp_codemode to batch tool calls.");
 		expect(text).toContain("- Use mcp_generate_image for illustrations.");
 		expect(text).not.toContain("edits[].oldText");

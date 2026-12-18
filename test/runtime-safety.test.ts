@@ -233,7 +233,26 @@ describe("abort cleanup", () => {
 		expect(decisions.some((entry) => entry.event === "exit" && entry.acp === decisions[0]?.acp)).toBe(true);
 	});
 
-	it("replays large history across silent batches on the turn after Esc abort without losing older context", async () => {
+	it("keeps the acknowledged ACP session across Esc and sends only the new request", async () => {
+		const { runtime, entries } = setup();
+		const history = [user("first")];
+		history.push(await turn(runtime, history), user("hang", 2));
+		const controller = new AbortController();
+		const pending = drain(runtime.stream(model, { messages: [...history] }, {
+			sessionId: "safety", apiKey: "test-key", signal: controller.signal,
+		}));
+		await vi.waitFor(() => expect(entries().filter(e => e.method === "session/prompt")).toHaveLength(2));
+		controller.abort();
+		const interrupted = await pending;
+		expect(interrupted.stopReason).toBe("aborted");
+		const mirror = user(NATIVE_TOOL_MIRROR_HEADER + "\nold output", 3);
+		const result = await turn(runtime, [...history, interrupted, mirror, user("new request", 4)]);
+		expect(result.stopReason).toBe("stop");
+		expect(entries().filter(e => e.method === "session/new")).toHaveLength(1);
+		expect(entries().filter(e => e.method === "session/prompt").at(-1)?.prompt).toEqual([{ type: "text", text: "new request" }]);
+	});
+
+	it("rebuilds rewritten history across silent batches after Esc without losing older context", async () => {
 		const fixture = setup();
 		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
 		const decisionFile = path.join(fixture.root, "bindings.jsonl");
@@ -288,7 +307,8 @@ describe("abort cleanup", () => {
 
 		const decisions = fs.readFileSync(decisionFile, "utf8").trim().split("\n")
 			.map((line) => JSON.parse(line) as Record<string, unknown>);
-		expect(decisions.some((entry) => entry.event === "drop" && entry.reason === "prompt incomplete")).toBe(true);
+		expect(decisions.some((entry) => entry.event === "cancel_ack")).toBe(true);
+		expect(decisions.some((entry) => entry.event === "drop" && entry.reason === "history rewritten")).toBe(true);
 		const batched = decisions.filter((entry) => entry.event === "prompt" && typeof entry.batches === "number");
 		expect(batched.map((entry) => entry.batch)).toEqual(batched.map((_, index) => index + 1));
 	});

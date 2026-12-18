@@ -5,7 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import { resolveConfigRoot } from "../config.js";
-import { type AgyCliAgent, resolveAntigravityAcpLaunch } from "./antigravity.js";
+import { type AgyCliAgent, resolveAgyCliAppDataDir, resolveAntigravityAcpLaunch } from "./antigravity.js";
 import { redact } from "./errors.js";
 import { macDownlink, PromptNetworkActivity } from "./network-activity.js";
 import { applyAcpProxyEnvironment } from "./proxy.js";
@@ -28,6 +28,8 @@ export interface AntigravityProcessOptions {
 	/** Appends the child's redacted stderr here. Defaults to
 	 * `resolveServerLogPath()` for the real server and to no log otherwise. */
 	logPath?: string;
+	/** Private agy log (not supervisor stderr) for this server. */
+	acpLogPath?: string;
 }
 
 export interface ProcessExit {
@@ -132,6 +134,7 @@ export function applyDefaultTlsEnvironment(
 
 export class AntigravityProcess {
 	readonly generation = nextGeneration++;
+	readonly acpLogPath: string | undefined;
 	readonly child: ChildProcessWithoutNullStreams;
 	readonly input: ReadableStream<Uint8Array>;
 	readonly output: WritableStream<Uint8Array>;
@@ -148,6 +151,7 @@ export class AntigravityProcess {
 		let command: string;
 		let args: string[];
 		let logPath = options.logPath;
+		this.acpLogPath = options.acpLogPath;
 		if (options.command) {
 			command = options.command;
 			args = options.args ?? [];
@@ -160,7 +164,14 @@ export class AntigravityProcess {
 						...(options.env !== undefined ? { env: options.env } : {}),
 						...(options.agent !== undefined ? { agent: options.agent } : {}),
 					});
-			if (!options.entryPath) logPath ??= resolveServerLogPath();
+			if (!options.entryPath) {
+				logPath ??= resolveServerLogPath();
+				// The supervised agy PID differs from child.pid. Never tail a shared "latest" log.
+				const dir = path.join(resolveAgyCliAppDataDir(options.env), "log");
+				fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+				this.acpLogPath ??= path.join(dir, `acp-server-${Date.now()}-${process.pid}-${this.generation}.log`);
+				launch.args.push("--log-file", this.acpLogPath);
+			}
 			command = nodeBinary;
 			args = [resolveSupervisorEntry(), "--command", launch.command, ...launch.args];
 		}
